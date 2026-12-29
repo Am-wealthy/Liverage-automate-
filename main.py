@@ -8,6 +8,7 @@ import random
 import re
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +26,7 @@ from image_pipeline import (
     generate_image as run_redundant_img2img,
     generate_text_to_image as run_redundant_txt2img,
 )
+from video_animator import generate_video_with_xt
 
 # Compatibility shim: moviepy==1.0.3 references deprecated PIL.Image.ANTIALIAS
 if not hasattr(Image, "ANTIALIAS"):
@@ -34,7 +36,9 @@ from moviepy.editor import (
     AudioFileClip,
     CompositeVideoClip,
     ImageClip,
+    VideoFileClip,
     concatenate_videoclips,
+    vfx,
 )
 
 FRAME_WIDTH = 720
@@ -45,7 +49,12 @@ GEN_HEIGHT = 1024
 FPS = 24
 OUTPUT_VIDEO = "final_video.mp4"
 TTS_VOICE = "en-US-AndrewNeural"
-GEMINI_MODEL = "gemini-3.5-flash-lite"
+GEMINI_MODELS = [
+    "gemini-3.5-flash-lite",
+    "gemini-3-flash-preview",
+    "gemini-2.5-flash",
+]
+GEMINI_MODEL = GEMINI_MODELS[0]
 CLOUDFLARE_IMAGE_MODEL = "@cf/black-forest-labs/flux-2-klein-9b"
 
 BASE_ROOM_PROMPTS = [
@@ -306,18 +315,98 @@ def analyze_room_with_gemini(room_img: Image.Image, gemini_api_key: str) -> dict
         "- center_y_percent must be between 28 and 84 so the target stays clear of the top-left item preview card."
     )
 
-    response = client.models.generate_content(
-        model=GEMINI_MODEL,
-        contents=[
-            types.Part.from_bytes(data=room_bytes, mime_type="image/jpeg"),
-            prompt,
-        ],
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-            temperature=0.7,
-        ),
-    )
+    response = None
+    last_err: Exception | None = None
+    used_model = GEMINI_MODEL
+    for model_name in GEMINI_MODELS:
+        for attempt in range(1, 4):
+            try:
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=[
+                        types.Part.from_bytes(data=room_bytes, mime_type="image/jpeg"),
+                        prompt,
+                    ],
+                    config=types.GenerateContentConfig(
+                        response_mime_type="application/json",
+                        temperature=0.7,
+                    ),
+                )
+                used_model = model_name
+                break
+            except Exception as exc:
+                last_err = exc
+                msg = str(exc).lower()
+                if "404" in msg or "not_found" in msg or "no longer available" in msg:
+                    print(f"    Gemini model '{model_name}' unavailable ({exc}); trying next...")
+                    break
+                is_transient = (
+                    "503" in msg
+                    or "unavailable" in msg
+                    or "high demand" in msg
+                    or "429" in msg
+                    or "resource_exhausted" in msg
+                    or "deadline_exceeded" in msg
+                    or "timeout" in msg
+                    or "500" in msg
+                    or "502" in msg
+                    or "504" in msg
+                )
+                if is_transient and attempt < 3:
+                    wait_s = 3.0 * (2 ** (attempt - 1))
+                    print(
+                        f"    Gemini '{model_name}' temporary error (attempt {attempt}/3); "
+                        f"retrying in {wait_s:.0f}s..."
+                    )
+                    time.sleep(wait_s)
+                    continue
+                print(f"    Gemini model '{model_name}' failed: {exc}; trying next...")
+                break
+        if response is not None:
+            break
 
+    if response is None:
+        print(
+            f"    All Gemini models hit errors ({last_err}); using curated fallback makeover plan."
+        )
+        return {
+            "intro": "This clean room feels unfinished right now. Watch three layered pieces transform it.",
+            "steps": [
+                {
+                    "item_name": "Textured Wool Area Rug",
+                    "item_preview_prompt": "Clean studio product photo of a warm cream hand-woven textured wool area rug centered on a plain dark charcoal studio surface, soft diffused lighting, luxury interior catalog photography, no text.",
+                    "regenerate_prompt": ensure_lock_command(
+                        "Place a warm cream hand-woven textured wool area rug flat on the floor beneath the center seating area."
+                    ),
+                    "voiceover": "First, this warm textured wool rug anchors the floor and softens all the hard lines.",
+                    "center_x_percent": 50.0,
+                    "center_y_percent": 74.0,
+                },
+                {
+                    "item_name": "Potted Olive Tree",
+                    "item_preview_prompt": "Clean studio product photo of a tall potted indoor olive tree in a matte terracotta ceramic planter centered on a plain dark charcoal studio surface, soft diffused lighting, no text.",
+                    "regenerate_prompt": ensure_lock_command(
+                        "Add a tall potted indoor olive tree in a matte terracotta planter in the open back corner beside the window."
+                    ),
+                    "voiceover": "Next, a tall potted olive tree brings fresh natural height and organic movement into the corner.",
+                    "center_x_percent": 74.0,
+                    "center_y_percent": 56.0,
+                },
+                {
+                    "item_name": "Framed Minimalist Art",
+                    "item_preview_prompt": "Clean studio product photo of a large framed minimalist neutral abstract canvas art print with thin oak frame centered on a plain dark charcoal studio surface, soft diffused lighting, no text.",
+                    "regenerate_prompt": ensure_lock_command(
+                        "Hang a large framed minimalist warm-beige and charcoal abstract art print centered on the empty main wall."
+                    ),
+                    "voiceover": "Finally, large framed abstract art pulls the empty wall together for a calm finished look.",
+                    "center_x_percent": 52.0,
+                    "center_y_percent": 36.0,
+                },
+            ],
+            "outro": "Three simple upgrades completely elevated this room. Subscribe for daily makeovers.",
+        }
+
+    print(f"    Room analysis completed via Gemini model: {used_model}")
     raw_text = (response.text or "").strip()
     if not raw_text:
         raise RuntimeError("Gemini returned an empty response.")
@@ -535,6 +624,80 @@ def pil_to_clip(img: Image.Image, duration: float) -> ImageClip:
     return ImageClip(np.array(img.convert("RGB"))).set_duration(duration)
 
 
+def _cover_resize_video_clip(clip: Any, target_w: int, target_h: int) -> Any:
+    """Scale and center-crop a VideoFileClip to fill target_w x target_h without distortion."""
+    scale = max(target_w / max(1, clip.w), target_h / max(1, clip.h))
+    resized = clip.resize(scale)
+    x_center = resized.w / 2.0
+    y_center = resized.h / 2.0
+    return resized.crop(
+        x_center=x_center,
+        y_center=y_center,
+        width=target_w,
+        height=target_h,
+    )
+
+
+def _ken_burns_clip(img: Image.Image, duration: float, zoom_amount: float = 0.06) -> Any:
+    """Smooth subtle push-in fallback when remote SVD video Spaces are unavailable."""
+    base_rgb = img.convert("RGB")
+    arr = np.array(base_rgb)
+
+    def make_frame(t: float) -> np.ndarray:
+        progress = min(1.0, max(0.0, t / max(0.01, duration)))
+        scale = 1.0 + zoom_amount * progress
+        crop_w = max(1, int(round(FRAME_WIDTH / scale)))
+        crop_h = max(1, int(round(FRAME_HEIGHT / scale)))
+        left = (FRAME_WIDTH - crop_w) // 2
+        top = (FRAME_HEIGHT - crop_h) // 2
+        cropped = Image.fromarray(arr[top : top + crop_h, left : left + crop_w])
+        return np.array(cropped.resize((FRAME_WIDTH, FRAME_HEIGHT), Image.Resampling.LANCZOS))
+
+    from moviepy.editor import VideoClip
+
+    return VideoClip(make_frame, duration=duration)
+
+
+def _build_animated_clip(
+    img: Image.Image,
+    duration: float,
+    tmp_dir: Path,
+    tag: str,
+    prompt: str,
+    opened_videos: list[Any],
+) -> Any:
+    src_path = str(tmp_dir / f"{tag}_src.png")
+    out_mp4 = str(tmp_dir / f"{tag}_svd.mp4")
+    img.convert("RGB").save(src_path, format="PNG")
+
+    video_path = generate_video_with_xt(
+        input_image_path=src_path,
+        prompt=prompt,
+        output_path=out_mp4,
+        motion_bucket_id=127,
+        fps=6,
+        num_frames=15,
+        seed=-1,
+        enable_preview=True,
+    )
+    if video_path and os.path.exists(video_path) and os.path.getsize(video_path) > 0:
+        try:
+            raw_vid = VideoFileClip(video_path, audio=False)
+            opened_videos.append(raw_vid)
+            fitted = _cover_resize_video_clip(raw_vid, FRAME_WIDTH, FRAME_HEIGHT)
+            if fitted.duration < duration:
+                fitted = fitted.fx(vfx.loop, duration=duration)
+            else:
+                fitted = fitted.subclip(0, duration)
+            print(f"    Animated '{tag}' clip using SVD XT 1.1 ({duration:.2f}s).")
+            return fitted.set_duration(duration)
+        except Exception as exc:
+            print(f"    Could not load SVD clip for '{tag}' ({exc}); using smooth zoom fallback.")
+
+    print(f"    Using smooth cinematic push-in fallback for '{tag}'.")
+    return _ken_burns_clip(img, duration)
+
+
 def build_video(
     cloudflare_account_id: str,
     cloudflare_api_token: str,
@@ -552,20 +715,28 @@ def build_video(
     print(f"    Planned steps: {[s['item_name'] for s in plan['steps']]}")
 
     opened_audio: list[AudioFileClip] = []
+    opened_videos: list[Any] = []
     clips: list[Any] = []
     final_video = None
 
     with tempfile.TemporaryDirectory() as tmp_dir:
         tmp = Path(tmp_dir)
         try:
-            # Intro clip
-            print("3/6 Generating intro voiceover...")
+            # Intro clip (animated via SVD XT 1.1 with smooth zoom fallback)
+            print("3/6 Generating intro voiceover and animating opening shot...")
             intro_audio_path = str(tmp / "intro.mp3")
             generate_voiceover(plan["intro"], intro_audio_path)
             intro_audio = AudioFileClip(intro_audio_path)
             opened_audio.append(intro_audio)
             intro_dur = max(2.0, intro_audio.duration + 0.15)
-            intro_clip = pil_to_clip(base_room, intro_dur).set_audio(intro_audio)
+            intro_clip = _build_animated_clip(
+                base_room,
+                intro_dur,
+                tmp,
+                tag="intro",
+                prompt="Cinematic shot, slow motion, gentle camera drift across the quiet room",
+                opened_videos=opened_videos,
+            ).set_audio(intro_audio)
             clips.append(intro_clip)
 
             current_room = base_room.copy()
@@ -622,15 +793,22 @@ def build_video(
 
                 current_room = updated_room
 
-            # Outro clip
-            print("6/6 Generating outro voiceover and stitching final_video.mp4...")
+            # Outro clip (animated grand reveal via SVD XT 1.1 with smooth zoom fallback)
+            print("6/6 Animating final reveal, generating outro voiceover, and stitching final_video.mp4...")
             outro_audio_path = str(tmp / "outro.mp3")
             generate_voiceover(plan["outro"], outro_audio_path)
             outro_audio = AudioFileClip(outro_audio_path)
             opened_audio.append(outro_audio)
             outro_dur = max(2.4, outro_audio.duration + 0.5)
             outro_clip = (
-                pil_to_clip(current_room, outro_dur)
+                _build_animated_clip(
+                    current_room,
+                    outro_dur,
+                    tmp,
+                    tag="outro",
+                    prompt="Cinematic shot, slow motion reveal of the finished cozy room",
+                    opened_videos=opened_videos,
+                )
                 .set_audio(outro_audio)
                 .fadeout(0.5)
             )
@@ -654,6 +832,11 @@ def build_video(
             for clip in clips:
                 try:
                     clip.close()
+                except Exception:
+                    pass
+            for vid in opened_videos:
+                try:
+                    vid.close()
                 except Exception:
                     pass
             for audio in opened_audio:
