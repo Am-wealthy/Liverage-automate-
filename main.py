@@ -1,5 +1,6 @@
 import asyncio
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import io
 import json
 import math
@@ -676,9 +677,10 @@ def _build_animated_clip(
         output_path=out_mp4,
         motion_bucket_id=127,
         fps=6,
-        num_frames=15,
+        num_frames=12,
         seed=-1,
         enable_preview=True,
+        timeout_sec=50.0,
     )
     if video_path and os.path.exists(video_path) and os.path.getsize(video_path) > 0:
         try:
@@ -722,32 +724,33 @@ def build_video(
     with tempfile.TemporaryDirectory() as tmp_dir:
         tmp = Path(tmp_dir)
         try:
-            # Intro clip (animated via SVD XT 1.1 with smooth zoom fallback)
-            print("3/6 Generating intro voiceover and animating opening shot...")
+            # Intro clip: fast smooth cinematic push-in (reserves SVD XT 1.1 for the grand outro reveal)
+            print("3/6 Generating intro voiceover and item previews in parallel...")
             intro_audio_path = str(tmp / "intro.mp3")
             generate_voiceover(plan["intro"], intro_audio_path)
             intro_audio = AudioFileClip(intro_audio_path)
             opened_audio.append(intro_audio)
             intro_dur = max(2.0, intro_audio.duration + 0.15)
-            intro_clip = _build_animated_clip(
-                base_room,
-                intro_dur,
-                tmp,
-                tag="intro",
-                prompt="Cinematic shot, slow motion, gentle camera drift across the quiet room",
-                opened_videos=opened_videos,
-            ).set_audio(intro_audio)
+            intro_clip = _ken_burns_clip(base_room, intro_dur).set_audio(intro_audio)
             clips.append(intro_clip)
+
+            # Generate all 3 item previews concurrently to cut Step 4 wait time ~3x
+            print("4/6 Generating all 3 item previews in parallel...")
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                preview_futures = [
+                    pool.submit(
+                        generate_item_preview,
+                        preview_prompt=step["item_preview_prompt"],
+                        seed=base_seed + idx * 17,
+                    )
+                    for idx, step in enumerate(plan["steps"], start=1)
+                ]
+                item_previews = [fut.result() for fut in preview_futures]
 
             current_room = base_room.copy()
 
             # Progressive step clips: item preview FIRST + pointer -> full regenerated room
-            for idx, step in enumerate(plan["steps"], start=1):
-                print(f"4/6 Step {idx}/3 — generating item preview: {step['item_name']}...")
-                item_preview = generate_item_preview(
-                    preview_prompt=step["item_preview_prompt"],
-                    seed=base_seed + idx * 17,
-                )
+            for idx, (step, item_preview) in enumerate(zip(plan["steps"], item_previews), start=1):
 
                 pointer_frame = draw_pointer_and_preview(
                     base_room=current_room,
@@ -820,8 +823,8 @@ def build_video(
                 fps=FPS,
                 codec="libx264",
                 audio_codec="aac",
-                preset="medium",
-                threads=2,
+                preset="veryfast",
+                threads=4,
                 ffmpeg_params=["-pix_fmt", "yuv420p", "-movflags", "+faststart"],
                 logger=None,
             )

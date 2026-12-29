@@ -18,7 +18,7 @@ from typing import Any, Callable
 
 import requests
 
-from image_pipeline import _make_gradio_client
+from image_pipeline import _make_gradio_client, _run_with_timeout
 
 DEFAULT_VIDEO_SPACES = [
     "stabilityai/stable-video-diffusion-img2vid-xt-1-1",
@@ -81,7 +81,10 @@ def _discover_video_kwargs(
     """Inspect a Space's Gradio API schema to match SVD img2vid parameters dynamically."""
     candidates: list[tuple[str, dict[str, Any]]] = []
     try:
-        api_info = client.view_api(return_format="dict")
+        try:
+            api_info = client.view_api(return_format="dict", print_info=False)
+        except TypeError:
+            api_info = client.view_api(return_format="dict")
     except Exception:
         return candidates
 
@@ -137,10 +140,11 @@ def generate_video_with_xt(
     output_path: str = "generated_video.mp4",
     motion_bucket_id: int = 127,
     fps: int = 6,
-    num_frames: int = 15,
+    num_frames: int = 12,
     seed: int = -1,
     enable_preview: bool = True,
     space_ids: list[str] | None = None,
+    timeout_sec: float = 50.0,
 ) -> str | None:
     """Generate an animated MP4 clip from a still image using SVD XT 1.1 on Hugging Face."""
     if not os.path.exists(input_image_path):
@@ -153,76 +157,78 @@ def generate_video_with_xt(
     img_handle = handle_file(input_image_path)
 
     for space_id in spaces:
-        print(f"[video] Connecting to {space_id}...")
-        try:
-            client = _make_gradio_client(space_id)
-        except Exception as exc:
-            print(f"[video] Could not connect to {space_id}: {exc}")
-            continue
+        print(f"[video] Connecting to {space_id} (timeout {timeout_sec:.0f}s)...")
 
-        attempts: list[Callable[[], Any]] = []
-        for api_name, kwargs in _discover_video_kwargs(
-            client,
-            img_handle,
-            prompt,
-            motion_bucket_id,
-            fps,
-            num_frames,
-            seed,
-            enable_preview,
-        ):
-            attempts.append(lambda name=api_name, kw=kwargs: client.predict(**kw, api_name=name))
-
-        attempts.extend(
-            [
-                lambda: client.predict(
-                    img_handle,
-                    prompt,
-                    motion_bucket_id,
-                    fps,
-                    num_frames,
-                    seed,
-                    enable_preview,
-                    api_name="/predict",
-                ),
-                lambda: client.predict(
-                    input_image=img_handle,
-                    motion_bucket_id=motion_bucket_id,
-                    fps=fps,
-                    num_frames=num_frames,
-                    api_name="/predict",
-                ),
-                lambda: client.predict(
-                    image=img_handle,
-                    motion_bucket_id=motion_bucket_id,
-                    fps_id=fps,
-                    seed=seed,
-                    api_name="/video",
-                ),
-            ]
-        )
-
-        for attempt in attempts:
-            try:
-                result = attempt()
-                ref = _extract_video_ref(result)
-                if not ref:
-                    print(f"[video] Space {space_id} returned no video file: {str(result)[:200]}")
+        def _run_space(sid: str = space_id) -> str | None:
+            client = _make_gradio_client(sid)
+            attempts: list[Callable[[], Any]] = []
+            for api_name, kwargs in _discover_video_kwargs(
+                client,
+                img_handle,
+                prompt,
+                motion_bucket_id,
+                fps,
+                num_frames,
+                seed,
+                enable_preview,
+            ):
+                attempts.append(lambda name=api_name, kw=kwargs: client.predict(**kw, api_name=name))
+            attempts.extend(
+                [
+                    lambda: client.predict(
+                        img_handle,
+                        prompt,
+                        motion_bucket_id,
+                        fps,
+                        num_frames,
+                        seed,
+                        enable_preview,
+                        api_name="/predict",
+                    ),
+                    lambda: client.predict(
+                        input_image=img_handle,
+                        motion_bucket_id=motion_bucket_id,
+                        fps=fps,
+                        num_frames=num_frames,
+                        api_name="/predict",
+                    ),
+                    lambda: client.predict(
+                        image=img_handle,
+                        motion_bucket_id=motion_bucket_id,
+                        fps_id=fps,
+                        seed=seed,
+                        api_name="/video",
+                    ),
+                ]
+            )
+            for attempt in attempts:
+                try:
+                    result = attempt()
+                    ref = _extract_video_ref(result)
+                    if not ref:
+                        continue
+                    return _save_video_ref(ref, output_path)
+                except Exception as exc:
+                    err_lower = str(exc).lower()
+                    if (
+                        "429" in err_lower
+                        or "quota" in err_lower
+                        or "zerogpu" in err_lower
+                        or "invalid username or password" in err_lower
+                        or "unauthorized" in err_lower
+                    ):
+                        raise
                     continue
-                saved = _save_video_ref(ref, output_path)
+            return None
+
+        try:
+            saved = _run_with_timeout(_run_space, timeout_sec, label=f"video:{space_id}")
+            if saved:
                 print(f"[video] Success! Animated video saved to {saved} via {space_id}")
                 return saved
-            except Exception as exc:
-                err_lower = str(exc).lower()
-                print(f"[video] {space_id} attempt failed: {exc}")
-                if (
-                    "429" in err_lower
-                    or "quota" in err_lower
-                    or "zerogpu" in err_lower
-                    or "invalid username or password" in err_lower
-                    or "unauthorized" in err_lower
-                ):
-                    break
+            print(f"[video] Space {space_id} returned no video file.")
+        except Exception as exc:
+            print(f"[video] Skipping {space_id}: {exc}")
 
     print("[video] All remote SVD Spaces unavailable; returning None for fallback.")
     return None

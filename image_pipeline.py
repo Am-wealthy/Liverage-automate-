@@ -15,8 +15,10 @@ import base64
 import io
 import json
 import os
+import queue
 import shutil
 import sys
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -33,8 +35,29 @@ LOCK_COMMAND = (
 
 DEFAULT_DENOISING_STRENGTH = 0.35
 DEFAULT_SEED = 42
-DEFAULT_MAX_RETRIES = 2
-DEFAULT_TIMEOUT_SEC = 120
+DEFAULT_MAX_RETRIES = 1
+DEFAULT_TIMEOUT_SEC = 45
+
+
+def _run_with_timeout(fn: Callable[[], Any], timeout_sec: float, label: str = "call") -> Any:
+    """Run a blocking call on a daemon thread so hung Gradio sockets never stall the job."""
+    result_q: queue.Queue[tuple[bool, Any]] = queue.Queue(maxsize=1)
+
+    def _worker() -> None:
+        try:
+            result_q.put((True, fn()))
+        except Exception as exc:
+            result_q.put((False, exc))
+
+    t = threading.Thread(target=_worker, daemon=True)
+    t.start()
+    try:
+        ok, payload = result_q.get(timeout=timeout_sec)
+    except queue.Empty as exc:
+        raise TimeoutError(f"{label} timed out after {timeout_sec:.0f}s") from exc
+    if not ok:
+        raise payload
+    return payload
 
 
 class RateLimitError(RuntimeError):
@@ -207,7 +230,7 @@ def _run_ai_horde_job(payload: dict[str, Any], output_path: str, timeout_sec: in
         "https://aihorde.net/api/v2/generate/async",
         headers=headers,
         json=payload,
-        timeout=60,
+        timeout=30,
     )
     _check_http_error(submit, "ai_horde")
     job_id = submit.json().get("id")
@@ -217,8 +240,8 @@ def _run_ai_horde_job(payload: dict[str, Any], output_path: str, timeout_sec: in
     status_url = f"https://aihorde.net/api/v2/generate/status/{job_id}"
     deadline = time.time() + timeout_sec
     while time.time() < deadline:
-        time.sleep(5)
-        poll = requests.get(status_url, headers={"Client-Agent": headers["Client-Agent"]}, timeout=30)
+        time.sleep(3)
+        poll = requests.get(status_url, headers={"Client-Agent": headers["Client-Agent"]}, timeout=20)
         if not poll.ok:
             continue
         data = poll.json()
@@ -232,14 +255,14 @@ def _run_ai_horde_job(payload: dict[str, Any], output_path: str, timeout_sec: in
             if not img_ref:
                 raise RuntimeError("AI Horde generation missing image data.")
             if img_ref.startswith("http://") or img_ref.startswith("https://"):
-                img_resp = requests.get(img_ref, timeout=60)
+                img_resp = requests.get(img_ref, timeout=30)
                 img_resp.raise_for_status()
                 return _save_image_bytes(img_resp.content, output_path)
             if img_ref.startswith("data:") and "," in img_ref:
                 img_ref = img_ref.split(",", 1)[1]
             return _save_image_bytes(base64.b64decode(img_ref), output_path)
 
-    raise RuntimeError(f"AI Horde job {job_id} timed out after {timeout_sec}s.")
+    raise TimeoutError(f"AI Horde job {job_id} timed out after {timeout_sec}s.")
 
 
 AI_HORDE_PHOTOREAL_MODELS = [
@@ -253,12 +276,18 @@ AI_HORDE_PHOTOREAL_MODELS = [
 def _run_ai_horde_with_model_fallback(
     payload: dict[str, Any],
     output_path: str,
-    timeout_sec: int = 180,
+    timeout_sec: int = 70,
 ) -> str:
     filtered_payload = {**payload, "models": AI_HORDE_PHOTOREAL_MODELS}
+    started = time.time()
     try:
         return _run_ai_horde_job(filtered_payload, output_path, timeout_sec=timeout_sec)
+    except TimeoutError:
+        raise
     except Exception as exc:
+        elapsed = time.time() - started
+        if elapsed > 20:
+            raise
         print(f"[ai_horde] Preferred photorealistic models failed ({exc}); retrying without model filter...")
         return _run_ai_horde_job(payload, output_path, timeout_sec=timeout_sec)
 
@@ -272,7 +301,7 @@ def call_ai_horde_img2img(
     width, height = _horde_safe_dims(int(config.get("width", 576)), int(config.get("height", 1024)))
     strength = float(config.get("denoising_strength", DEFAULT_DENOISING_STRENGTH))
     seed = str(int(config.get("seed", DEFAULT_SEED)))
-    steps = int(config.get("steps", 25))
+    steps = int(config.get("steps", 16))
 
     ref_bytes = _encode_reference_jpeg(input_img_path, max_side=max(width, height))
     b64_img = base64.b64encode(ref_bytes).decode("ascii")
@@ -296,7 +325,7 @@ def call_ai_horde_img2img(
     return _run_ai_horde_with_model_fallback(
         payload,
         output_path,
-        timeout_sec=int(config.get("timeout_sec", 180)),
+        timeout_sec=int(config.get("timeout_sec", 70)),
     )
 
 
@@ -307,7 +336,7 @@ def call_ai_horde_txt2img(
 ) -> str:
     width, height = _horde_safe_dims(int(config.get("width", 576)), int(config.get("height", 1024)))
     seed = str(int(config.get("seed", DEFAULT_SEED)))
-    steps = int(config.get("steps", 25))
+    steps = int(config.get("steps", 16))
 
     payload = {
         "prompt": f"{prompt} ### blurry, distorted, text, watermark, cartoon, anime, low quality",
@@ -325,7 +354,7 @@ def call_ai_horde_txt2img(
     return _run_ai_horde_with_model_fallback(
         payload,
         output_path,
-        timeout_sec=int(config.get("timeout_sec", 180)),
+        timeout_sec=int(config.get("timeout_sec", 70)),
     )
 
 
@@ -339,7 +368,10 @@ def _discover_img2img_kwargs(
     """Inspect a Gradio Space API schema and build matching img2img call kwargs."""
     candidates: list[tuple[str, dict[str, Any]]] = []
     try:
-        api_info = client.view_api(return_format="dict")
+        try:
+            api_info = client.view_api(return_format="dict", print_info=False)
+        except TypeError:
+            api_info = client.view_api(return_format="dict")
     except Exception:
         return candidates
 
@@ -412,59 +444,63 @@ def call_gradio_hf(
     seed = int(config.get("seed", DEFAULT_SEED))
     img_handle = handle_file(input_img_path)
 
+    space_timeout = float(config.get("space_timeout_sec", 45))
     last_err: Exception | None = None
     result: Any = None
     for space_id in space_ids:
+        def _run_space(sid: str = space_id) -> Any:
+            client = _make_gradio_client(sid)
+            attempts: list[Callable[[], Any]] = []
+            for api_name, kwargs in _discover_img2img_kwargs(client, img_handle, prompt, strength, seed):
+                attempts.append(lambda name=api_name, kw=kwargs: client.predict(**kw, api_name=name))
+            attempts.extend(
+                [
+                    lambda: client.predict(
+                        image=img_handle,
+                        prompt=prompt,
+                        negative_prompt="blurry, distorted, low quality, changed background",
+                        strength=strength,
+                        seed=seed,
+                        api_name="/predict",
+                    ),
+                    lambda: client.predict(
+                        input_image=img_handle,
+                        prompt=prompt,
+                        seed=seed,
+                        randomize_seed=False,
+                        api_name="/infer",
+                    ),
+                    lambda: client.predict(
+                        img_handle,
+                        prompt,
+                        "",
+                        strength,
+                        7.5,
+                        seed,
+                        api_name="/predict",
+                    ),
+                ]
+            )
+            inner_err: Exception | None = None
+            for attempt in attempts:
+                try:
+                    return attempt()
+                except Exception as exc:
+                    inner_err = exc
+                    if "429" in str(exc) or "rate limit" in str(exc).lower() or "zerogpu" in str(exc).lower():
+                        break
+                    continue
+            raise RuntimeError(f"Gradio space '{sid}' failed: {inner_err}")
+
         try:
-            client = _make_gradio_client(space_id)
+            print(f"[gradio_hf] Trying space '{space_id}' (timeout {space_timeout:.0f}s)...")
+            result = _run_with_timeout(_run_space, space_timeout, label=f"gradio:{space_id}")
+            if result is not None:
+                break
         except Exception as exc:
             last_err = exc
+            print(f"[gradio_hf] Skipping '{space_id}': {exc}")
             continue
-
-        attempts: list[Callable[[], Any]] = []
-        for api_name, kwargs in _discover_img2img_kwargs(client, img_handle, prompt, strength, seed):
-            attempts.append(lambda name=api_name, kw=kwargs: client.predict(**kw, api_name=name))
-
-        attempts.extend(
-            [
-                lambda: client.predict(
-                    image=img_handle,
-                    prompt=prompt,
-                    negative_prompt="blurry, distorted, low quality, changed background",
-                    strength=strength,
-                    seed=seed,
-                    api_name="/predict",
-                ),
-                lambda: client.predict(
-                    input_image=img_handle,
-                    prompt=prompt,
-                    seed=seed,
-                    randomize_seed=False,
-                    api_name="/infer",
-                ),
-                lambda: client.predict(
-                    img_handle,
-                    prompt,
-                    "",
-                    strength,
-                    7.5,
-                    seed,
-                    api_name="/predict",
-                ),
-            ]
-        )
-
-        for attempt in attempts:
-            try:
-                result = attempt()
-                break
-            except Exception as exc:
-                last_err = exc
-                if "429" in str(exc) or "rate limit" in str(exc).lower() or "zerogpu" in str(exc).lower():
-                    break
-                continue
-        if result is not None:
-            break
 
     if result is None:
         if last_err and ("429" in str(last_err) or "rate limit" in str(last_err).lower()):
@@ -630,7 +666,7 @@ DEFAULT_ROUTES: list[ImageRoute] = [
     ImageRoute(
         name="gradio_hf",
         handler=call_gradio_hf,
-        max_retries=1,
+        max_retries=0,
         config={
             "space_ids": [
                 "black-forest-labs/FLUX.1-Kontext-Dev",
@@ -639,24 +675,26 @@ DEFAULT_ROUTES: list[ImageRoute] = [
             ],
             "denoising_strength": DEFAULT_DENOISING_STRENGTH,
             "seed": DEFAULT_SEED,
+            "space_timeout_sec": 45,
         },
     ),
     ImageRoute(
         name="ai_horde",
         handler=call_ai_horde_img2img,
-        max_retries=1,
+        max_retries=0,
         config={
             "denoising_strength": DEFAULT_DENOISING_STRENGTH,
             "seed": DEFAULT_SEED,
             "width": 576,
             "height": 1024,
-            "steps": 25,
+            "steps": 16,
+            "timeout_sec": 70,
         },
     ),
     ImageRoute(
         name="cloudflare",
         handler=call_cloudflare,
-        max_retries=1,
+        max_retries=0,
         config={
             "models": [
                 "@cf/stabilityai/stable-diffusion-xl-base-1.0",
@@ -671,7 +709,7 @@ DEFAULT_ROUTES: list[ImageRoute] = [
     ImageRoute(
         name="stability_ai",
         handler=call_stability_ai,
-        max_retries=1,
+        max_retries=0,
         config={
             "endpoint": "https://api.stability.ai/v2beta/stable-image/generate/sd3",
             "model": "sd3",
@@ -822,9 +860,11 @@ def call_gradio_flux_schnell_txt2img(
     seed = int(config.get("seed", DEFAULT_SEED))
     steps = int(config.get("num_inference_steps", 4))
 
-    client = _make_gradio_client(space_id)
-    try:
-        result = client.predict(
+    timeout_sec = float(config.get("space_timeout_sec", 35))
+
+    def _run_flux() -> Any:
+        client = _make_gradio_client(space_id)
+        return client.predict(
             prompt=prompt,
             seed=seed,
             randomize_seed=False,
@@ -833,6 +873,9 @@ def call_gradio_flux_schnell_txt2img(
             num_inference_steps=steps,
             api_name="/infer",
         )
+
+    try:
+        result = _run_with_timeout(_run_flux, timeout_sec, label=f"gradio:{space_id}")
     except Exception as exc:
         msg = str(exc).lower()
         if "429" in msg or "rate limit" in msg or "quota" in msg or "zerogpu" in msg:
@@ -875,7 +918,7 @@ def call_pollinations_txt2img(
                 url,
                 params=params,
                 headers=headers,
-                timeout=DEFAULT_TIMEOUT_SEC,
+                timeout=25,
             )
             _check_http_error(response, f"pollinations:{model or 'default'}")
             content_type = response.headers.get("Content-Type", "").lower()
@@ -980,31 +1023,35 @@ DEFAULT_TXT2IMG_ROUTES: list[TextToImageRoute] = [
     TextToImageRoute(
         name="pollinations",
         handler=call_pollinations_txt2img,
-        max_retries=1,
+        max_retries=0,
         config={"model": "flux"},
     ),
     TextToImageRoute(
         name="gradio_flux_schnell",
         handler=call_gradio_flux_schnell_txt2img,
-        max_retries=1,
-        config={"space_id": "black-forest-labs/FLUX.1-schnell", "num_inference_steps": 4},
+        max_retries=0,
+        config={
+            "space_id": "black-forest-labs/FLUX.1-schnell",
+            "num_inference_steps": 4,
+            "space_timeout_sec": 35,
+        },
     ),
     TextToImageRoute(
         name="ai_horde",
         handler=call_ai_horde_txt2img,
-        max_retries=1,
-        config={"steps": 25},
+        max_retries=0,
+        config={"steps": 16, "timeout_sec": 70},
     ),
     TextToImageRoute(
         name="cloudflare",
         handler=call_cloudflare_txt2img,
-        max_retries=1,
+        max_retries=0,
         config={"model": "@cf/black-forest-labs/flux-2-klein-9b"},
     ),
     TextToImageRoute(
         name="stability_ai",
         handler=call_stability_ai_txt2img,
-        max_retries=1,
+        max_retries=0,
         config={
             "endpoint": "https://api.stability.ai/v2beta/stable-image/generate/sd3",
             "model": "sd3",
