@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 import edge_tts
+from gtts import gTTS
 import numpy as np
 import requests
 from google import genai
@@ -487,7 +488,7 @@ async def _synthesize_edge_tts(text: str, output_path: str) -> None:
     await communicate.save(output_path)
 
 
-def generate_voiceover(text: str, output_path: str, retries: int = 3) -> None:
+def generate_voiceover(text: str, output_path: str, retries: int = 2) -> None:
     last_err: Exception | None = None
     for attempt in range(1, retries + 1):
         try:
@@ -496,9 +497,13 @@ def generate_voiceover(text: str, output_path: str, retries: int = 3) -> None:
                 return
         except Exception as exc:
             last_err = exc
-            if attempt < retries:
-                continue
-    raise RuntimeError(f"edge-tts failed after {retries} attempts: {last_err}")
+            print(f"    edge-tts attempt {attempt}/{retries} failed: {exc}")
+
+    print(f"    Falling back to gTTS because edge-tts was rejected ({last_err}).")
+    tts = gTTS(text=text, lang="en", tld="com", slow=False)
+    tts.save(output_path)
+    if not os.path.exists(output_path) or os.path.getsize(output_path) == 0:
+        raise RuntimeError(f"Both edge-tts and gTTS failed to generate audio for: {text[:60]}")
 
 
 def pil_to_clip(img: Image.Image, duration: float) -> ImageClip:

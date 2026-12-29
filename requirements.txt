@@ -4,7 +4,8 @@ Pillow==11.1.0
 numpy==1.26.4
 rembg[cpu]==2.0.61
 onnxruntime==1.20.1
-edge-tts==6.1.19
+edge-tts>=7.0.0
+gTTS>=2.5.3
 moviepy==1.0.3
 decorator==4.4.2
 imageio==2.36.1
