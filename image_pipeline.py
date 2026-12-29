@@ -242,6 +242,28 @@ def _run_ai_horde_job(payload: dict[str, Any], output_path: str, timeout_sec: in
     raise RuntimeError(f"AI Horde job {job_id} timed out after {timeout_sec}s.")
 
 
+AI_HORDE_PHOTOREAL_MODELS = [
+    "Juggernaut XL",
+    "AlbedoBase XL (SDXL)",
+    "AlbedoBase XL 3.1",
+    "Realistic Vision",
+]
+
+
+def _run_ai_horde_with_model_fallback(
+    payload: dict[str, Any],
+    output_path: str,
+    timeout_sec: int = 180,
+) -> str:
+    # Try curated photorealistic checkpoints first; fall back to any active worker
+    filtered_payload = {**payload, "models": AI_HORDE_PHOTOREAL_MODELS}
+    try:
+        return _run_ai_horde_job(filtered_payload, output_path, timeout_sec=timeout_sec)
+    except Exception as exc:
+        print(f"[ai_horde] Preferred photorealistic models failed ({exc}); retrying without model filter...")
+        return _run_ai_horde_job(payload, output_path, timeout_sec=timeout_sec)
+
+
 def call_ai_horde_img2img(
     input_img_path: str,
     prompt: str,
@@ -251,17 +273,18 @@ def call_ai_horde_img2img(
     width, height = _horde_safe_dims(int(config.get("width", 576)), int(config.get("height", 1024)))
     strength = float(config.get("denoising_strength", DEFAULT_DENOISING_STRENGTH))
     seed = str(int(config.get("seed", DEFAULT_SEED)))
-    steps = int(config.get("steps", 20))
+    steps = int(config.get("steps", 25))
 
     ref_bytes = _encode_reference_jpeg(input_img_path, max_side=max(width, height))
     b64_img = base64.b64encode(ref_bytes).decode("ascii")
 
     payload = {
-        "prompt": f"{prompt} ### blurry, distorted, low quality, changed background",
+        "prompt": f"{prompt} ### blurry, distorted, low quality, cartoon, anime, changed background",
         "params": {
             "denoising_strength": strength,
+            "sampler_name": "k_dpmpp_2m",
             "steps": steps,
-            "cfg_scale": 7.5,
+            "cfg_scale": 7.0,
             "width": width,
             "height": height,
             "seed": seed,
@@ -271,7 +294,11 @@ def call_ai_horde_img2img(
         "nsfw": False,
         "r2": True,
     }
-    return _run_ai_horde_job(payload, output_path, timeout_sec=int(config.get("timeout_sec", 180)))
+    return _run_ai_horde_with_model_fallback(
+        payload,
+        output_path,
+        timeout_sec=int(config.get("timeout_sec", 180)),
+    )
 
 
 def call_ai_horde_txt2img(
@@ -281,13 +308,14 @@ def call_ai_horde_txt2img(
 ) -> str:
     width, height = _horde_safe_dims(int(config.get("width", 576)), int(config.get("height", 1024)))
     seed = str(int(config.get("seed", DEFAULT_SEED)))
-    steps = int(config.get("steps", 20))
+    steps = int(config.get("steps", 25))
 
     payload = {
-        "prompt": f"{prompt} ### blurry, distorted, text, watermark, low quality",
+        "prompt": f"{prompt} ### blurry, distorted, text, watermark, cartoon, anime, low quality",
         "params": {
+            "sampler_name": "k_dpmpp_2m",
             "steps": steps,
-            "cfg_scale": 7.5,
+            "cfg_scale": 7.0,
             "width": width,
             "height": height,
             "seed": seed,
@@ -295,12 +323,81 @@ def call_ai_horde_txt2img(
         "nsfw": False,
         "r2": True,
     }
-    return _run_ai_horde_job(payload, output_path, timeout_sec=int(config.get("timeout_sec", 180)))
+    return _run_ai_horde_with_model_fallback(
+        payload,
+        output_path,
+        timeout_sec=int(config.get("timeout_sec", 180)),
+    )
 
 
 # ---------------------------------------------------------------------------
 # Route 1: Hugging Face Space via gradio_client (free, no API key required)
 # ---------------------------------------------------------------------------
+def _discover_img2img_kwargs(
+    client: Any,
+    img_handle: Any,
+    prompt: str,
+    strength: float,
+    seed: int,
+) -> list[tuple[str, dict[str, Any]]]:
+    """Inspect a Gradio Space API schema and build matching img2img call kwargs."""
+    candidates: list[tuple[str, dict[str, Any]]] = []
+    try:
+        api_info = client.view_api(return_format="dict")
+    except Exception:
+        return candidates
+
+    named = api_info.get("named_endpoints") or {}
+    for api_name, spec in named.items():
+        params = spec.get("parameters") or []
+        if not params:
+            continue
+        kwargs: dict[str, Any] = {}
+        has_image = False
+        has_prompt = False
+        for p in params:
+            pname = str(p.get("parameter_name") or "").strip()
+            plower = pname.lower()
+            label = str(p.get("label") or "").lower()
+            ptype = str(p.get("type") or "").lower()
+            if not pname:
+                continue
+            if not has_image and (
+                "file" in ptype
+                or "image" in plower
+                or "img" in plower
+                or "image" in label
+            ):
+                kwargs[pname] = img_handle
+                has_image = True
+            elif not has_prompt and (
+                "prompt" in plower and "neg" not in plower
+                or "instruction" in plower
+                or ("prompt" in label and "negative" not in label)
+            ):
+                kwargs[pname] = prompt
+                has_prompt = True
+            elif "neg" in plower and "prompt" in plower:
+                kwargs[pname] = "blurry, distorted, low quality, changed background"
+            elif "strength" in plower or "denoise" in plower:
+                kwargs[pname] = strength
+            elif plower == "seed":
+                kwargs[pname] = seed
+            elif "random" in plower and "seed" in plower:
+                kwargs[pname] = False
+        if has_image and has_prompt:
+            candidates.append((api_name, kwargs))
+    # Prefer endpoints whose name hints at editing/inference
+    candidates.sort(
+        key=lambda item: (
+            0
+            if any(k in item[0].lower() for k in ("edit", "infer", "predict", "generate"))
+            else 1
+        )
+    )
+    return candidates
+
+
 def call_gradio_hf(
     input_img_path: str,
     prompt: str,
@@ -309,55 +406,78 @@ def call_gradio_hf(
 ) -> str:
     from gradio_client import handle_file
 
-    space_id = config.get("space_id", "multimodalart/stable-diffusion-xl")
+    space_ids: list[str] = list(
+        config.get("space_ids")
+        or [
+            config.get("space_id", "multimodalart/stable-diffusion-xl"),
+        ]
+    )
     strength = float(config.get("denoising_strength", DEFAULT_DENOISING_STRENGTH))
     seed = int(config.get("seed", DEFAULT_SEED))
-
-    client = _make_gradio_client(space_id)
     img_handle = handle_file(input_img_path)
-
-    # Try common SDXL Img2Img endpoint signatures cleanly
-    attempts: list[Callable[[], Any]] = [
-        lambda: client.predict(
-            image=img_handle,
-            prompt=prompt,
-            negative_prompt="blurry, distorted, low quality, changed background",
-            strength=strength,
-            seed=seed,
-            api_name="/predict",
-        ),
-        lambda: client.predict(
-            img_handle,
-            prompt,
-            "",
-            strength,
-            7.5,
-            seed,
-            api_name="/predict",
-        ),
-        lambda: client.predict(
-            source_img=img_handle,
-            prompt=prompt,
-            negative_prompt="blurry, distorted, low quality, changed background",
-            denoising_strength=strength,
-            seed=seed,
-            api_name="/infer",
-        ),
-    ]
 
     last_err: Exception | None = None
     result: Any = None
-    for attempt in attempts:
+    for space_id in space_ids:
         try:
-            result = attempt()
-            break
+            client = _make_gradio_client(space_id)
         except Exception as exc:
             last_err = exc
             if "429" in str(exc) or "rate limit" in str(exc).lower() or "quota" in str(exc).lower():
-                raise RateLimitError(f"gradio_hf rate limit: {exc}") from exc
+                continue
             continue
-    else:
-        raise RuntimeError(f"Gradio space '{space_id}' prediction failed: {last_err}")
+
+        # 1) Auto-discovered endpoint calls from the live Space schema
+        attempts: list[Callable[[], Any]] = []
+        for api_name, kwargs in _discover_img2img_kwargs(client, img_handle, prompt, strength, seed):
+            attempts.append(lambda name=api_name, kw=kwargs: client.predict(**kw, api_name=name))
+
+        # 2) Common fallback signatures if schema lookup didn't match
+        attempts.extend(
+            [
+                lambda: client.predict(
+                    image=img_handle,
+                    prompt=prompt,
+                    negative_prompt="blurry, distorted, low quality, changed background",
+                    strength=strength,
+                    seed=seed,
+                    api_name="/predict",
+                ),
+                lambda: client.predict(
+                    input_image=img_handle,
+                    prompt=prompt,
+                    seed=seed,
+                    randomize_seed=False,
+                    api_name="/infer",
+                ),
+                lambda: client.predict(
+                    img_handle,
+                    prompt,
+                    "",
+                    strength,
+                    7.5,
+                    seed,
+                    api_name="/predict",
+                ),
+            ]
+        )
+
+        for attempt in attempts:
+            try:
+                result = attempt()
+                break
+            except Exception as exc:
+                last_err = exc
+                if "429" in str(exc) or "rate limit" in str(exc).lower() or "zerogpu" in str(exc).lower():
+                    break
+                continue
+        if result is not None:
+            break
+
+    if result is None:
+        if last_err and ("429" in str(last_err) or "rate limit" in str(last_err).lower()):
+            raise RateLimitError(f"gradio_hf rate limit across {space_ids}: {last_err}") from last_err
+        raise RuntimeError(f"Gradio spaces {space_ids} prediction failed: {last_err}")
 
     out_ref = _parse_gradio_output_path(result)
     if out_ref.startswith("http://") or out_ref.startswith("https://"):
@@ -520,7 +640,11 @@ DEFAULT_ROUTES: list[ImageRoute] = [
         handler=call_gradio_hf,
         max_retries=1,
         config={
-            "space_id": "multimodalart/stable-diffusion-xl",
+            "space_ids": [
+                "black-forest-labs/FLUX.1-Kontext-Dev",
+                "Qwen/Qwen-Image-Edit",
+                "multimodalart/stable-diffusion-xl",
+            ],
             "denoising_strength": DEFAULT_DENOISING_STRENGTH,
             "seed": DEFAULT_SEED,
         },
@@ -534,7 +658,7 @@ DEFAULT_ROUTES: list[ImageRoute] = [
             "seed": DEFAULT_SEED,
             "width": 576,
             "height": 1024,
-            "steps": 20,
+            "steps": 25,
         },
     ),
     ImageRoute(

@@ -8,6 +8,7 @@ import random
 import re
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -45,7 +46,12 @@ GEN_HEIGHT = 1024
 FPS = 24
 OUTPUT_VIDEO = "final_video.mp4"
 TTS_VOICE = "en-US-AndrewNeural"
-GEMINI_MODEL = "gemini-3.5-flash-lite"
+GEMINI_MODELS = [
+    "gemini-3.5-flash-lite",
+    "gemini-3-flash-preview",
+    "gemini-2.5-flash",
+]
+GEMINI_MODEL = GEMINI_MODELS[0]
 CLOUDFLARE_IMAGE_MODEL = "@cf/black-forest-labs/flux-2-klein-9b"
 
 BASE_ROOM_PROMPTS = [
@@ -306,18 +312,60 @@ def analyze_room_with_gemini(room_img: Image.Image, gemini_api_key: str) -> dict
         "- center_y_percent must be between 28 and 84 so the target stays clear of the top-left item preview card."
     )
 
-    response = client.models.generate_content(
-        model=GEMINI_MODEL,
-        contents=[
-            types.Part.from_bytes(data=room_bytes, mime_type="image/jpeg"),
-            prompt,
-        ],
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-            temperature=0.7,
-        ),
-    )
+    response = None
+    last_err: Exception | None = None
+    used_model = GEMINI_MODEL
+    for model_name in GEMINI_MODELS:
+        for attempt in range(1, 4):
+            try:
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=[
+                        types.Part.from_bytes(data=room_bytes, mime_type="image/jpeg"),
+                        prompt,
+                    ],
+                    config=types.GenerateContentConfig(
+                        response_mime_type="application/json",
+                        temperature=0.7,
+                    ),
+                )
+                used_model = model_name
+                break
+            except Exception as exc:
+                last_err = exc
+                msg = str(exc).lower()
+                if "404" in msg or "not_found" in msg or "no longer available" in msg:
+                    print(f"    Gemini model '{model_name}' unavailable ({exc}); trying next...")
+                    break
+                is_transient = (
+                    "503" in msg
+                    or "unavailable" in msg
+                    or "high demand" in msg
+                    or "429" in msg
+                    or "resource_exhausted" in msg
+                    or "deadline_exceeded" in msg
+                    or "timeout" in msg
+                    or "500" in msg
+                    or "502" in msg
+                    or "504" in msg
+                )
+                if is_transient and attempt < 3:
+                    wait_s = 3.0 * (2 ** (attempt - 1))
+                    print(
+                        f"    Gemini '{model_name}' temporary error (attempt {attempt}/3); "
+                        f"retrying in {wait_s:.0f}s..."
+                    )
+                    time.sleep(wait_s)
+                    continue
+                print(f"    Gemini model '{model_name}' failed: {exc}; trying next...")
+                break
+        if response is not None:
+            break
 
+    if response is None:
+        raise RuntimeError(f"All Gemini models failed during room analysis: {last_err}")
+
+    print(f"    Room analysis completed via Gemini model: {used_model}")
     raw_text = (response.text or "").strip()
     if not raw_text:
         raise RuntimeError("Gemini returned an empty response.")
