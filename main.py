@@ -35,7 +35,7 @@ FPS = 24
 OUTPUT_VIDEO = "final_video.mp4"
 TTS_VOICE = "en-US-AndrewNeural"
 UNSPLASH_SEARCH_URL = "https://api.unsplash.com/search/photos"
-GEMINI_MODEL = "gemini-2.5-flash-lite"
+GEMINI_MODEL = "gemini-3.5-flash-lite"
 
 ROOM_QUERIES = [
     "minimalist empty room interior",
