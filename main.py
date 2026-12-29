@@ -39,7 +39,7 @@ FPS = 24
 OUTPUT_VIDEO = "final_video.mp4"
 TTS_VOICE = "en-US-AndrewNeural"
 GEMINI_MODEL = "gemini-3.5-flash-lite"
-CLOUDFLARE_IMAGE_MODEL = "@cf/meta/muse-image-2.0"
+CLOUDFLARE_IMAGE_MODEL = "meta/muse-image-2.0"
 LOCK_COMMAND = (
     "Keep the subject's face, pose, clothing, lighting, and background "
     "completely identical to the reference image."
@@ -105,25 +105,53 @@ def clamp_float(value: Any, low: float, high: float, default: float) -> float:
     return max(low, min(high, num))
 
 
+def _extract_image_ref(obj: Any) -> str | None:
+    if isinstance(obj, str) and obj.strip():
+        return obj.strip()
+    if isinstance(obj, dict):
+        # Check direct keys first
+        for key in ("b64_json", "image", "url"):
+            val = obj.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+        # Check list containers
+        for key in ("images", "data"):
+            val = obj.get(key)
+            if isinstance(val, list) and val:
+                found = _extract_image_ref(val[0])
+                if found:
+                    return found
+        # Check nested result envelope
+        if "result" in obj:
+            return _extract_image_ref(obj["result"])
+    return None
+
+
 def _decode_cloudflare_image(response: requests.Response) -> Image.Image:
     content_type = response.headers.get("Content-Type", "").lower()
 
-    if "application/json" in content_type:
-        payload = response.json()
-        if not payload.get("success", True):
-            raise RuntimeError(f"Cloudflare Workers AI error: {payload}")
-        result = payload.get("result", payload)
-        b64_img = (
-            result.get("image")
-            if isinstance(result, dict)
-            else None
-        )
-        if not b64_img:
-            raise RuntimeError(f"Cloudflare JSON response did not include an image: {str(payload)[:300]}")
-        img_bytes = base64.b64decode(b64_img)
-    else:
-        img_bytes = response.content
+    if "application/json" not in content_type:
+        return Image.open(io.BytesIO(response.content)).convert("RGB")
 
+    payload = response.json()
+    if isinstance(payload, dict) and payload.get("success") is False:
+        raise RuntimeError(f"Cloudflare Workers AI error: {payload}")
+
+    ref = _extract_image_ref(payload)
+    if not ref:
+        raise RuntimeError(
+            f"Cloudflare JSON response did not include an image: {str(payload)[:400]}"
+        )
+
+    if ref.startswith("http://") or ref.startswith("https://"):
+        img_resp = requests.get(ref, timeout=60)
+        img_resp.raise_for_status()
+        return Image.open(io.BytesIO(img_resp.content)).convert("RGB")
+
+    if ref.startswith("data:") and "," in ref:
+        ref = ref.split(",", 1)[1]
+
+    img_bytes = base64.b64decode(ref)
     return Image.open(io.BytesIO(img_bytes)).convert("RGB")
 
 
@@ -158,48 +186,49 @@ def cloudflare_generate_or_edit_image(
     reference_image: Image.Image | None = None,
     seed: int | None = None,
 ) -> Image.Image:
-    url = (
-        f"https://api.cloudflare.com/client/v4/accounts/{account_id}"
-        f"/ai/run/{CLOUDFLARE_IMAGE_MODEL}"
-    )
-    headers = {"Authorization": f"Bearer {api_token}"}
+    clean_account = account_id.strip()
+    if "/" in clean_account or "http" in clean_account.lower():
+        raise RuntimeError(
+            "CLOUDFLARE_ACCOUNT_ID must be only your raw Account ID string (no URL or slashes)."
+        )
+
+    # meta/muse-image-2.0 is routed via POST /accounts/{ACCOUNT_ID}/ai/run with model in JSON body
+    url = f"https://api.cloudflare.com/client/v4/accounts/{clean_account}/ai/run"
+    headers = {
+        "Authorization": f"Bearer {api_token}",
+        "Content-Type": "application/json",
+    }
 
     final_prompt = (
         ensure_lock_command(prompt) if reference_image is not None else prompt[:2000]
     )
+    size_str = "1024x1024" if width == height else "1024x1536"
 
-    # For reference edits, try crisp 768px first and fall back to 512px if size-constrained
-    ref_sizes = [768, 512] if reference_image is not None else [0]
+    ref_sizes = [1024, 768] if reference_image is not None else [0]
     last_err: Exception | None = None
 
     for ref_max in ref_sizes:
-        data: dict[str, str] = {
+        input_payload: dict[str, Any] = {
             "prompt": final_prompt,
-            "width": str(width),
-            "height": str(height),
+            "size": size_str,
         }
-        if seed is not None:
-            data["seed"] = str(seed)
+        if reference_image is not None:
+            ref_bytes = _encode_reference_jpeg(reference_image, ref_max)
+            b64_ref = base64.b64encode(ref_bytes).decode("ascii")
+            input_payload["images"] = [f"data:image/jpeg;base64,{b64_ref}"]
+
+        body = {
+            "model": CLOUDFLARE_IMAGE_MODEL,
+            "input": input_payload,
+        }
 
         try:
-            # Always send multipart/form-data (let requests set the boundary header automatically)
-            if reference_image is not None:
-                ref_bytes = _encode_reference_jpeg(reference_image, ref_max)
-                response = requests.post(
-                    url,
-                    headers=headers,
-                    data=data,
-                    files={"image": ("reference.jpg", ref_bytes, "image/jpeg")},
-                    timeout=120,
-                )
-            else:
-                multipart_fields = [(k, (None, v)) for k, v in data.items()]
-                response = requests.post(
-                    url,
-                    headers=headers,
-                    files=multipart_fields,
-                    timeout=120,
-                )
+            response = requests.post(
+                url,
+                headers=headers,
+                json=body,
+                timeout=120,
+            )
             if not response.ok:
                 raise RuntimeError(
                     f"HTTP {response.status_code}: {response.text[:400]}"
