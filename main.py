@@ -23,6 +23,7 @@ from image_pipeline import (
     DEFAULT_SEED,
     ensure_lock_command,
     generate_image as run_redundant_img2img,
+    generate_text_to_image as run_redundant_txt2img,
 )
 
 # Compatibility shim: moviepy==1.0.3 references deprecated PIL.Image.ANTIALIAS
@@ -237,17 +238,25 @@ def cloudflare_generate_or_edit_image(
     raise RuntimeError(f"Cloudflare Workers AI image request failed: {last_err}")
 
 
-def generate_base_room(account_id: str, api_token: str, seed: int) -> Image.Image:
+def generate_base_room(seed: int) -> Image.Image:
     prompt = random.choice(BASE_ROOM_PROMPTS)
     print(f"    Base room prompt seed={seed}")
-    raw = cloudflare_generate_or_edit_image(
-        prompt=prompt,
-        account_id=account_id,
-        api_token=api_token,
-        width=GEN_WIDTH,
-        height=GEN_HEIGHT,
-        seed=seed,
-    )
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        out_path = str(Path(tmp_dir) / "base_room.png")
+        report = run_redundant_txt2img(
+            prompt=prompt,
+            output_path=out_path,
+            width=GEN_WIDTH,
+            height=GEN_HEIGHT,
+            seed=seed,
+        )
+        if report["status"] != "success":
+            raise RuntimeError(
+                f"All base-room text-to-image routes failed: {'; '.join(report['errors'])}"
+            )
+        print(f"    Base room generated via route: {report['route_used']}")
+        with Image.open(report["image_saved_to"]) as img:
+            raw = img.convert("RGB").copy()
     return ImageOps.fit(
         raw,
         (FRAME_WIDTH, FRAME_HEIGHT),
@@ -350,20 +359,23 @@ def analyze_room_with_gemini(room_img: Image.Image, gemini_api_key: str) -> dict
     }
 
 
-def generate_item_preview(
-    preview_prompt: str,
-    account_id: str,
-    api_token: str,
-    seed: int,
-) -> Image.Image:
-    raw = cloudflare_generate_or_edit_image(
-        prompt=preview_prompt,
-        account_id=account_id,
-        api_token=api_token,
-        width=512,
-        height=512,
-        seed=seed,
-    )
+def generate_item_preview(preview_prompt: str, seed: int) -> Image.Image:
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        out_path = str(Path(tmp_dir) / "item_preview.png")
+        report = run_redundant_txt2img(
+            prompt=preview_prompt,
+            output_path=out_path,
+            width=512,
+            height=512,
+            seed=seed,
+        )
+        if report["status"] != "success":
+            raise RuntimeError(
+                f"All item-preview text-to-image routes failed: {'; '.join(report['errors'])}"
+            )
+        print(f"    Item preview generated via route: {report['route_used']}")
+        with Image.open(report["image_saved_to"]) as img:
+            raw = img.convert("RGB").copy()
     return ImageOps.fit(raw, (512, 512), method=Image.Resampling.LANCZOS)
 
 
@@ -531,8 +543,8 @@ def build_video(
 ) -> None:
     base_seed = DEFAULT_SEED
 
-    print(f"1/6 Generating vertical base room via Cloudflare ({CLOUDFLARE_IMAGE_MODEL})...")
-    base_room = generate_base_room(cloudflare_account_id, cloudflare_api_token, seed=base_seed)
+    print("1/6 Generating vertical base room via redundant text-to-image pipeline...")
+    base_room = generate_base_room(seed=base_seed)
 
     print(f"2/6 Analyzing room and planning 3 makeover layers with {GEMINI_MODEL}...")
     plan = analyze_room_with_gemini(base_room, gemini_api_key)
@@ -563,8 +575,6 @@ def build_video(
                 print(f"4/6 Step {idx}/3 — generating item preview: {step['item_name']}...")
                 item_preview = generate_item_preview(
                     preview_prompt=step["item_preview_prompt"],
-                    account_id=cloudflare_account_id,
-                    api_token=cloudflare_api_token,
                     seed=base_seed + idx * 17,
                 )
 
@@ -654,8 +664,8 @@ def build_video(
 
 
 def main() -> int:
-    cloudflare_account_id = require_env("CLOUDFLARE_ACCOUNT_ID")
-    cloudflare_api_token = require_env("CLOUDFLARE_API_TOKEN")
+    cloudflare_account_id = os.environ.get("CLOUDFLARE_ACCOUNT_ID", "").strip()
+    cloudflare_api_token = os.environ.get("CLOUDFLARE_API_TOKEN", "").strip()
     gemini_api_key = require_env("GEMINI_API_KEY")
     build_video(
         cloudflare_account_id=cloudflare_account_id,

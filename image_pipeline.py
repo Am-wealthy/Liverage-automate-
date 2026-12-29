@@ -21,6 +21,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import quote
 
 import requests
 from PIL import Image
@@ -42,6 +43,10 @@ class RateLimitError(RuntimeError):
     def __init__(self, message: str, retry_after: float | None = None):
         super().__init__(message)
         self.retry_after = retry_after
+
+
+class QuotaExhaustedError(RuntimeError):
+    """Raised when a route's daily/billing quota is exhausted (non-retryable)."""
 
 
 def ensure_lock_command(delta_prompt: str, max_length: int = 2000) -> str:
@@ -136,6 +141,15 @@ def _decode_and_save_response(response: requests.Response, output_path: str) -> 
 def _check_http_error(response: requests.Response, route_name: str) -> None:
     if response.ok:
         return
+    body = response.text[:400]
+    lower_body = body.lower()
+    if (
+        '"code":4006' in lower_body
+        or "daily free allocation" in lower_body
+        or "insufficient unified billing" in lower_body
+        or "used up your daily" in lower_body
+    ):
+        raise QuotaExhaustedError(f"{route_name} quota exhausted (HTTP {response.status_code}): {body}")
     if response.status_code == 429:
         retry_header = response.headers.get("Retry-After")
         retry_after = None
@@ -145,12 +159,10 @@ def _check_http_error(response: requests.Response, route_name: str) -> None:
             except ValueError:
                 retry_after = None
         raise RateLimitError(
-            f"{route_name} rate limited (HTTP 429): {response.text[:300]}",
+            f"{route_name} rate limited (HTTP 429): {body}",
             retry_after=retry_after,
         )
-    raise RuntimeError(
-        f"{route_name} HTTP {response.status_code}: {response.text[:400]}"
-    )
+    raise RuntimeError(f"{route_name} HTTP {response.status_code}: {body}")
 
 
 def _parse_gradio_output_path(result: Any) -> str:
@@ -323,7 +335,7 @@ def call_cloudflare(
 
             _check_http_error(response, f"cloudflare:{model}")
             return _decode_and_save_response(response, output_path)
-        except RateLimitError:
+        except (RateLimitError, QuotaExhaustedError):
             raise
         except Exception as exc:
             last_err = exc
@@ -471,6 +483,11 @@ def generate_image(
                 }
                 print(json.dumps(report, indent=2))
                 return report
+            except QuotaExhaustedError as exc:
+                err_msg = f"{route.name} (attempt {attempt}): {exc}"
+                errors.append(err_msg)
+                print(f"[pipeline] Quota exhausted (skipping retries): {err_msg}")
+                break
             except RateLimitError as exc:
                 err_msg = f"{route.name} (attempt {attempt}): {exc}"
                 errors.append(err_msg)
@@ -490,6 +507,285 @@ def generate_image(
                 if attempt < total_attempts:
                     backoff = float(2 ** attempt)
                     print(f"[pipeline] Backing off {backoff:.1f}s before retrying '{route.name}'...")
+                    time.sleep(backoff)
+
+    report = {
+        "status": "failed",
+        "route_used": None,
+        "image_saved_to": "",
+        "errors": errors,
+    }
+    print(json.dumps(report, indent=2))
+    return report
+
+
+# ---------------------------------------------------------------------------
+# Redundant Text-to-Image Routes (used for base room & item previews)
+# Priority:
+#   1. gradio_flux_schnell — Free HF Space (black-forest-labs/FLUX.1-schnell)
+#   2. pollinations        — Free no-key endpoint (image.pollinations.ai)
+#   3. cloudflare          — Cloudflare Workers AI free-tier daily Neurons
+#   4. stability_ai        — Stability AI SD3 REST API (optional paid fallback)
+# ---------------------------------------------------------------------------
+def _make_gradio_client(space_id: str) -> Any:
+    from gradio_client import Client
+
+    hf_token = os.environ.get("HF_TOKEN", "").strip() or None
+    if hf_token:
+        try:
+            return Client(space_id, token=hf_token)
+        except TypeError:
+            return Client(space_id, hf_token=hf_token)
+    return Client(space_id)
+
+
+def _save_gradio_result(result: Any, output_path: str) -> str:
+    out_ref = _parse_gradio_output_path(result)
+    if out_ref.startswith("http://") or out_ref.startswith("https://"):
+        resp = requests.get(out_ref, timeout=60)
+        resp.raise_for_status()
+        return _save_image_bytes(resp.content, output_path)
+
+    dest = Path(output_path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with Image.open(out_ref) as img:
+        rgb = img.convert("RGB")
+        ext = dest.suffix.lower()
+        fmt = "JPEG" if ext in (".jpg", ".jpeg") else "PNG"
+        rgb.save(dest, format=fmt)
+    if not dest.exists() or dest.stat().st_size == 0:
+        shutil.copyfile(out_ref, dest)
+    return str(dest)
+
+
+def call_gradio_flux_schnell_txt2img(
+    prompt: str,
+    output_path: str,
+    config: dict[str, Any],
+) -> str:
+    space_id = config.get("space_id", "black-forest-labs/FLUX.1-schnell")
+    width = int(config.get("width", 576))
+    height = int(config.get("height", 1024))
+    seed = int(config.get("seed", DEFAULT_SEED))
+    steps = int(config.get("num_inference_steps", 4))
+
+    client = _make_gradio_client(space_id)
+    try:
+        result = client.predict(
+            prompt=prompt,
+            seed=seed,
+            randomize_seed=False,
+            width=width,
+            height=height,
+            num_inference_steps=steps,
+            api_name="/infer",
+        )
+    except Exception as exc:
+        msg = str(exc).lower()
+        if "429" in msg or "rate limit" in msg or "quota" in msg or "zerogpu" in msg:
+            raise RateLimitError(f"gradio_flux_schnell limit: {exc}") from exc
+        raise RuntimeError(f"Gradio space '{space_id}' failed: {exc}") from exc
+    return _save_gradio_result(result, output_path)
+
+
+def call_pollinations_txt2img(
+    prompt: str,
+    output_path: str,
+    config: dict[str, Any],
+) -> str:
+    width = int(config.get("width", 576))
+    height = int(config.get("height", 1024))
+    seed = int(config.get("seed", DEFAULT_SEED))
+    model = str(config.get("model", "flux"))
+
+    encoded_prompt = quote(prompt[:1000], safe="")
+    url = f"https://image.pollinations.ai/prompt/{encoded_prompt}"
+    response = requests.get(
+        url,
+        params={
+            "width": width,
+            "height": height,
+            "seed": seed,
+            "model": model,
+            "nologo": "true",
+        },
+        timeout=DEFAULT_TIMEOUT_SEC,
+    )
+    _check_http_error(response, "pollinations")
+    if not response.content:
+        raise RuntimeError("Pollinations returned an empty image body.")
+    return _save_image_bytes(response.content, output_path)
+
+
+def call_cloudflare_txt2img(
+    prompt: str,
+    output_path: str,
+    config: dict[str, Any],
+) -> str:
+    account_id = os.environ.get("CLOUDFLARE_ACCOUNT_ID", "").strip()
+    api_token = os.environ.get("CLOUDFLARE_API_TOKEN", "").strip()
+    if not account_id or not api_token:
+        raise RuntimeError(
+            "Missing CLOUDFLARE_ACCOUNT_ID or CLOUDFLARE_API_TOKEN environment variable."
+        )
+    if "/" in account_id or "http" in account_id.lower():
+        raise RuntimeError("CLOUDFLARE_ACCOUNT_ID must be the raw Account ID without URL or slashes.")
+
+    model = config.get("model", "@cf/black-forest-labs/flux-2-klein-9b")
+    width = int(config.get("width", 576))
+    height = int(config.get("height", 1024))
+    seed = int(config.get("seed", DEFAULT_SEED))
+    url = f"https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/run/{model}"
+
+    multipart_fields = [
+        ("prompt", (None, prompt[:2000])),
+        ("width", (None, str(width))),
+        ("height", (None, str(height))),
+        ("seed", (None, str(seed))),
+    ]
+    response = requests.post(
+        url,
+        headers={"Authorization": f"Bearer {api_token}"},
+        files=multipart_fields,
+        timeout=DEFAULT_TIMEOUT_SEC,
+    )
+    _check_http_error(response, f"cloudflare:{model}")
+    return _decode_and_save_response(response, output_path)
+
+
+def call_stability_ai_txt2img(
+    prompt: str,
+    output_path: str,
+    config: dict[str, Any],
+) -> str:
+    api_key = os.environ.get("STABILITY_API_KEY", "").strip()
+    if not api_key:
+        raise RuntimeError("Missing STABILITY_API_KEY environment variable.")
+
+    endpoint = config.get(
+        "endpoint",
+        "https://api.stability.ai/v2beta/stable-image/generate/sd3",
+    )
+    model = config.get("model", "sd3")
+    width = int(config.get("width", 576))
+    height = int(config.get("height", 1024))
+    seed = int(config.get("seed", DEFAULT_SEED))
+    aspect_ratio = "9:16" if height > width else ("16:9" if width > height else "1:1")
+    output_format = "jpeg" if Path(output_path).suffix.lower() in (".jpg", ".jpeg") else "png"
+
+    response = requests.post(
+        endpoint,
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Accept": "application/json",
+        },
+        files={"none": ("", b"")},
+        data={
+            "mode": "text-to-image",
+            "model": model,
+            "prompt": prompt,
+            "aspect_ratio": aspect_ratio,
+            "seed": str(seed),
+            "output_format": output_format,
+        },
+        timeout=DEFAULT_TIMEOUT_SEC,
+    )
+    _check_http_error(response, "stability_ai")
+    return _decode_and_save_response(response, output_path)
+
+
+@dataclass
+class TextToImageRoute:
+    name: str
+    handler: Callable[[str, str, dict[str, Any]], str]
+    max_retries: int = DEFAULT_MAX_RETRIES
+    config: dict[str, Any] = field(default_factory=dict)
+
+
+DEFAULT_TXT2IMG_ROUTES: list[TextToImageRoute] = [
+    TextToImageRoute(
+        name="gradio_flux_schnell",
+        handler=call_gradio_flux_schnell_txt2img,
+        max_retries=1,
+        config={"space_id": "black-forest-labs/FLUX.1-schnell", "num_inference_steps": 4},
+    ),
+    TextToImageRoute(
+        name="pollinations",
+        handler=call_pollinations_txt2img,
+        max_retries=2,
+        config={"model": "flux"},
+    ),
+    TextToImageRoute(
+        name="cloudflare",
+        handler=call_cloudflare_txt2img,
+        max_retries=1,
+        config={"model": "@cf/black-forest-labs/flux-2-klein-9b"},
+    ),
+    TextToImageRoute(
+        name="stability_ai",
+        handler=call_stability_ai_txt2img,
+        max_retries=1,
+        config={
+            "endpoint": "https://api.stability.ai/v2beta/stable-image/generate/sd3",
+            "model": "sd3",
+        },
+    ),
+]
+
+
+def generate_text_to_image(
+    prompt: str,
+    output_path: str,
+    width: int = 576,
+    height: int = 1024,
+    seed: int = DEFAULT_SEED,
+    routes: list[TextToImageRoute] | None = None,
+) -> dict[str, Any]:
+    """Run redundant text-to-image generation across free-first routes."""
+    active_routes = routes if routes is not None else DEFAULT_TXT2IMG_ROUTES
+    errors: list[str] = []
+
+    for route in active_routes:
+        total_attempts = 1 + max(0, route.max_retries)
+        cfg = {**route.config, "width": width, "height": height, "seed": seed}
+        for attempt in range(1, total_attempts + 1):
+            try:
+                print(
+                    f"[txt2img] Trying route '{route.name}' "
+                    f"(attempt {attempt}/{total_attempts})..."
+                )
+                saved_path = route.handler(prompt, output_path, cfg)
+                report = {
+                    "status": "success",
+                    "route_used": route.name,
+                    "image_saved_to": saved_path,
+                    "errors": errors,
+                }
+                print(json.dumps(report, indent=2))
+                return report
+            except QuotaExhaustedError as exc:
+                err_msg = f"{route.name} (attempt {attempt}): {exc}"
+                errors.append(err_msg)
+                print(f"[txt2img] Quota exhausted (skipping retries): {err_msg}")
+                break
+            except RateLimitError as exc:
+                err_msg = f"{route.name} (attempt {attempt}): {exc}"
+                errors.append(err_msg)
+                print(f"[txt2img] Rate limited: {err_msg}")
+                if attempt < total_attempts:
+                    wait_s = exc.retry_after if exc.retry_after is not None else float(2 ** attempt)
+                    wait_s = max(1.0, min(wait_s, 30.0))
+                    print(f"[txt2img] Waiting {wait_s:.1f}s before retrying '{route.name}'...")
+                    time.sleep(wait_s)
+            except Exception as exc:
+                err_msg = f"{route.name} (attempt {attempt}): {exc}"
+                errors.append(err_msg)
+                print(f"[txt2img] Failed: {err_msg}")
+                if "Missing " in str(exc) and "environment variable" in str(exc):
+                    break
+                if attempt < total_attempts:
+                    backoff = float(2 ** attempt)
+                    print(f"[txt2img] Backing off {backoff:.1f}s before retrying '{route.name}'...")
                     time.sleep(backoff)
 
     report = {
