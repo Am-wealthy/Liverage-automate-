@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import io
 import json
 import math
@@ -16,8 +17,7 @@ import numpy as np
 import requests
 from google import genai
 from google.genai import types
-from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
-from rembg import new_session, remove
+from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 # Compatibility shim: moviepy==1.0.3 references deprecated PIL.Image.ANTIALIAS
 if not hasattr(Image, "ANTIALIAS"):
@@ -32,18 +32,39 @@ from moviepy.editor import (
 
 FRAME_WIDTH = 720
 FRAME_HEIGHT = 1280
+# Cloudflare Workers AI FLUX.2 works cleanly with multiples of 16/64
+GEN_WIDTH = 576
+GEN_HEIGHT = 1024
 FPS = 24
 OUTPUT_VIDEO = "final_video.mp4"
 TTS_VOICE = "en-US-AndrewNeural"
-UNSPLASH_SEARCH_URL = "https://api.unsplash.com/search/photos"
 GEMINI_MODEL = "gemini-3.5-flash-lite"
+CLOUDFLARE_IMAGE_MODEL = "@cf/black-forest-labs/flux-2-klein-4b"
 
-ROOM_QUERIES = [
-    "minimalist empty room interior",
-    "plain modern living room sofa",
-    "minimalist neutral bedroom interior",
-    "simple apartment room bare wall",
-    "clean scandinavian living room",
+BASE_ROOM_PROMPTS = [
+    (
+        "Architectural interior photography, vertical 9:16 eye-level wide shot of a clean, "
+        "well-arranged minimalist bachelor apartment living room before decorating. "
+        "Soft natural daylight from a large side window, warm oak hardwood floor, matte "
+        "off-white walls, centered charcoal-grey sofa, slim walnut coffee table. Tidy "
+        "yet completely bare: no rug, no wall art, no plants, no floor lamp, no curtains, "
+        "no throw pillows. Straight vertical lines, photorealistic editorial photo."
+    ),
+    (
+        "Architectural interior photography, vertical 9:16 eye-level wide shot of a calm, "
+        "minimalist single-person studio bedroom before decorating. Smooth pale dove-grey "
+        "back wall, white-framed side window with soft morning daylight, light ash wood "
+        "floor, upholstered oatmeal linen platform bed with crisp white duvet, two plain "
+        "oak nightstands. Very neat yet bare: no wall art, no rug, no lamps, no curtains, "
+        "no throw blanket, no decorative pillows. Straight verticals, photorealistic."
+    ),
+    (
+        "Architectural interior photography, vertical 9:16 eye-level wide shot of a tidy "
+        "modern apartment lounge corner before styling. Matte warm-white plaster walls, "
+        "honey oak floor, tall black-framed window on the left, a single sleek tan leather "
+        "armchair and small round oak side table. Clean and minimal with empty walls, no "
+        "rug, no plants, no lamp, no curtains, no decor accessories. Photorealistic."
+    ),
 ]
 
 FONT_CANDIDATES = [
@@ -80,102 +101,114 @@ def clamp_float(value: Any, low: float, high: float, default: float) -> float:
     return max(low, min(high, num))
 
 
-def fetch_unsplash_photos(
-    query: str,
-    access_key: str,
-    orientation: str | None = None,
-    per_page: int = 15,
-) -> list[dict[str, Any]]:
-    headers = {
-        "Authorization": f"Client-ID {access_key}",
-        "Accept-Version": "v1",
-    }
-    params: dict[str, Any] = {
-        "query": query,
-        "per_page": per_page,
-        "page": 1,
-        "content_filter": "high",
-    }
-    if orientation:
-        params["orientation"] = orientation
+def _decode_cloudflare_image(response: requests.Response) -> Image.Image:
+    content_type = response.headers.get("Content-Type", "").lower()
 
-    response = requests.get(
-        UNSPLASH_SEARCH_URL,
-        headers=headers,
-        params=params,
-        timeout=30,
+    if "application/json" in content_type:
+        payload = response.json()
+        if not payload.get("success", True):
+            raise RuntimeError(f"Cloudflare Workers AI error: {payload}")
+        result = payload.get("result", payload)
+        b64_img = (
+            result.get("image")
+            if isinstance(result, dict)
+            else None
+        )
+        if not b64_img:
+            raise RuntimeError(f"Cloudflare JSON response did not include an image: {str(payload)[:300]}")
+        img_bytes = base64.b64decode(b64_img)
+    else:
+        img_bytes = response.content
+
+    return Image.open(io.BytesIO(img_bytes)).convert("RGB")
+
+
+def _encode_reference_jpeg(img: Image.Image, max_side: int) -> bytes:
+    ref = img.convert("RGB").copy()
+    ref.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
+    buf = io.BytesIO()
+    ref.save(buf, format="JPEG", quality=90)
+    return buf.getvalue()
+
+
+def cloudflare_generate_or_edit_image(
+    prompt: str,
+    account_id: str,
+    api_token: str,
+    width: int = GEN_WIDTH,
+    height: int = GEN_HEIGHT,
+    reference_image: Image.Image | None = None,
+    seed: int | None = None,
+) -> Image.Image:
+    url = (
+        f"https://api.cloudflare.com/client/v4/accounts/{account_id}"
+        f"/ai/run/{CLOUDFLARE_IMAGE_MODEL}"
     )
-    response.raise_for_status()
-    data = response.json()
-    return data.get("results", [])
+    headers = {"Authorization": f"Bearer {api_token}"}
 
-
-def track_unsplash_download(photo: dict[str, Any], access_key: str) -> None:
-    download_location = photo.get("links", {}).get("download_location")
-    if not download_location:
-        return
-    try:
-        requests.get(
-            download_location,
-            headers={
-                "Authorization": f"Client-ID {access_key}",
-                "Accept-Version": "v1",
-            },
-            timeout=10,
-        )
-    except requests.RequestException:
-        pass
-
-
-def download_bytes(url: str) -> bytes:
-    response = requests.get(url, timeout=30)
-    response.raise_for_status()
-    return response.content
-
-
-def fetch_vertical_room_image(unsplash_access_key: str) -> Image.Image:
-    queries = ROOM_QUERIES[:]
-    random.shuffle(queries)
-
-    photos: list[dict[str, Any]] = []
-    for query in queries:
-        results = fetch_unsplash_photos(
-            query=query,
-            access_key=unsplash_access_key,
-            orientation="portrait",
-            per_page=15,
-        )
-        if results:
-            photos.extend(results)
-            if len(photos) >= 12:
-                break
-
-    if not photos:
-        raise RuntimeError("No minimalist room photos returned by the Unsplash API.")
-
-    random.shuffle(photos)
+    # For reference edits, try crisp 768px first and fall back to 512px if size-constrained
+    ref_sizes = [768, 512] if reference_image is not None else [0]
     last_err: Exception | None = None
-    for photo in photos[:6]:
-        urls = photo.get("urls", {})
-        img_url = urls.get("regular") or urls.get("full") or urls.get("small")
-        if not img_url:
-            continue
+
+    for ref_max in ref_sizes:
+        data: dict[str, str] = {
+            "prompt": prompt[:2000],
+            "width": str(width),
+            "height": str(height),
+        }
+        if seed is not None:
+            data["seed"] = str(seed)
+
         try:
-            raw = download_bytes(img_url)
-            track_unsplash_download(photo, unsplash_access_key)
-            img = Image.open(io.BytesIO(raw)).convert("RGB")
-            fitted = ImageOps.fit(
-                img,
-                (FRAME_WIDTH, FRAME_HEIGHT),
-                method=Image.Resampling.LANCZOS,
-                centering=(0.5, 0.5),
-            )
-            return fitted
+            # Do NOT set Content-Type manually so requests adds the multipart boundary
+            if reference_image is not None:
+                ref_bytes = _encode_reference_jpeg(reference_image, ref_max)
+                response = requests.post(
+                    url,
+                    headers=headers,
+                    data=data,
+                    files={"input_image_0": ("room.jpg", ref_bytes, "image/jpeg")},
+                    timeout=120,
+                )
+            else:
+                multipart_fields = [(k, (None, v)) for k, v in data.items()]
+                response = requests.post(
+                    url,
+                    headers=headers,
+                    files=multipart_fields,
+                    timeout=120,
+                )
+            if not response.ok:
+                raise RuntimeError(
+                    f"HTTP {response.status_code}: {response.text[:400]}"
+                )
+            return _decode_cloudflare_image(response)
         except Exception as exc:
             last_err = exc
-            continue
+            if reference_image is not None and ref_max != ref_sizes[-1]:
+                print(f"    Retrying Cloudflare edit with smaller reference image after: {exc}")
+                continue
 
-    raise RuntimeError(f"Failed to download a valid room photo from Unsplash: {last_err}")
+    raise RuntimeError(f"Cloudflare Workers AI image request failed: {last_err}")
+
+
+def generate_base_room(account_id: str, api_token: str, seed: int) -> Image.Image:
+    prompt = random.choice(BASE_ROOM_PROMPTS)
+    print(f"    Base room prompt seed={seed}")
+    raw = cloudflare_generate_or_edit_image(
+        prompt=prompt,
+        account_id=account_id,
+        api_token=api_token,
+        width=GEN_WIDTH,
+        height=GEN_HEIGHT,
+        seed=seed,
+    )
+    return ImageOps.fit(
+        raw,
+        (FRAME_WIDTH, FRAME_HEIGHT),
+        method=Image.Resampling.LANCZOS,
+        centering=(0.5, 0.5),
+    )
 
 
 def strip_json_fences(raw_text: str) -> str:
@@ -193,35 +226,30 @@ def analyze_room_with_gemini(room_img: Image.Image, gemini_api_key: str) -> dict
     room_bytes = buf.getvalue()
 
     prompt = (
-        "You are an expert interior designer writing a fast-paced YouTube Shorts "
-        "room makeover script for this exact vertical 9:16 photo (720x1280).\n\n"
-        "Analyze the visible empty spots in the room (bare wall, empty corner, bare floor "
-        "edge, empty table/nightstand, etc.) and select EXACTLY 3 REAL physical decor "
-        "items that can be photographed standalone and cleanly cut out—such as a potted "
-        "indoor plant, framed wall art, sculptural floor lamp, ceramic table lamp, vase "
-        "with branches, or wall mirror. DO NOT choose flat floor rugs, curtains, built-in "
-        "renovation items, or paint.\n\n"
+        "You are an expert interior designer creating a YouTube Shorts room makeover "
+        "video for this exact vertical 9:16 photo (720x1280).\n\n"
+        "Look closely at the room and pick EXACTLY 3 cohesive upgrades that layer on "
+        "one after another so everything blends harmoniously (for example: Step 1 a "
+        "textured area rug or throw pillows, Step 2 a warm floor lamp or tall indoor "
+        "plant, Step 3 framed wall art or sheer linen curtains).\n\n"
         "Return ONLY valid JSON matching this exact structure:\n"
         "{\n"
-        '  "intro": "Punchy 1-sentence hook (max 18 words) pointing out how plain the room feels.",\n'
+        '  "intro": "Punchy 1-sentence hook (max 18 words) noting how clean yet unfinished the room looks.",\n'
         '  "steps": [\n'
         "    {\n"
         '      "item_name": "Short human-friendly name (2-4 words)",\n'
-        '      "unsplash_search": "Clean stock-photo query for a standalone object on a simple background (e.g. \'potted fiddle leaf fig plant white background\' or \'framed minimalist wall art isolated\')",\n'
-        '      "voiceover": "Natural 1-2 sentence narration (max 24 words) explaining what is missing here and how this item elevates the room.",\n'
+        '      "item_preview_prompt": "Clean studio product photo of [exact item description] centered on a plain dark charcoal studio surface, soft diffused lighting, minimalist luxury interior catalog photography, no text.",\n'
+        '      "regenerate_prompt": "Keep the EXACT same room architecture, camera angle, window, flooring, existing furniture, and previously added items from the reference image unchanged. Naturally ADD [detailed item description with exact placement, color, and material] with realistic shadows and warm lighting so everything blends seamlessly.",\n'
+        '      "voiceover": "Natural 1-2 sentence narration (max 24 words) pointing at this spot, naming the item shown on screen, and explaining why it blends.",\n'
         '      "center_x_percent": 50,\n'
-        '      "center_y_percent": 40,\n'
-        '      "item_width_percent": 28,\n'
-        '      "has_floor_shadow": true\n'
+        '      "center_y_percent": 45\n'
         "    }\n"
         "  ],\n"
         '  "outro": "Satisfying 1-sentence wrap-up (max 16 words) inviting viewers to like and subscribe."\n'
         "}\n\n"
         "Coordinate rules:\n"
-        "- Place center_x_percent between 18 and 82 so items stay cleanly inside the frame.\n"
-        "- Place center_y_percent between 28 and 84 so items avoid the top-left preview corner.\n"
-        "- Keep item_width_percent realistic for perspective (18 to 40).\n"
-        "- Set has_floor_shadow to true for floor-standing items (plants, floor lamps) and false for wall-mounted items (framed art, wall mirrors)."
+        "- center_x_percent must be between 18 and 82.\n"
+        "- center_y_percent must be between 28 and 84 so the target stays clear of the top-left item preview card."
     )
 
     response = client.models.generate_content(
@@ -248,96 +276,88 @@ def analyze_room_with_gemini(room_img: Image.Image, gemini_api_key: str) -> dict
     normalized_steps: list[dict[str, Any]] = []
     for raw_step in steps[:3]:
         item_name = str(raw_step.get("item_name", "Decor Accent")).strip() or "Decor Accent"
-        unsplash_search = str(raw_step.get("unsplash_search", item_name)).strip() or item_name
+        preview_prompt = (
+            str(raw_step.get("item_preview_prompt", "")).strip()
+            or f"Studio product photo of a modern minimalist {item_name} on a plain dark neutral background, soft lighting, no text."
+        )
+        regen_prompt = (
+            str(raw_step.get("regenerate_prompt", "")).strip()
+            or f"Keep the exact same room, camera angle, lighting, and existing furniture from the reference image unchanged. Seamlessly add a {item_name} with realistic shadows and natural blending."
+        )
         voiceover = (
-            str(raw_step.get("voiceover", f"Adding a {item_name} brings balance to this spot.")).strip()
+            str(raw_step.get("voiceover", f"Adding this {item_name} warms up the space and ties the palette together.")).strip()
         )
         normalized_steps.append(
             {
                 "item_name": item_name,
-                "unsplash_search": unsplash_search,
+                "item_preview_prompt": preview_prompt,
+                "regenerate_prompt": regen_prompt,
                 "voiceover": voiceover,
                 "center_x_percent": clamp_float(raw_step.get("center_x_percent"), 18.0, 82.0, 50.0),
-                "center_y_percent": clamp_float(raw_step.get("center_y_percent"), 28.0, 84.0, 52.0),
-                "item_width_percent": clamp_float(raw_step.get("item_width_percent"), 18.0, 42.0, 28.0),
-                "has_floor_shadow": bool(raw_step.get("has_floor_shadow", True)),
+                "center_y_percent": clamp_float(raw_step.get("center_y_percent"), 28.0, 84.0, 54.0),
             }
         )
 
     return {
-        "intro": str(parsed.get("intro", "This room is clean, yet it feels unfinished. Watch three simple upgrades transform it.")).strip(),
+        "intro": str(parsed.get("intro", "This room is clean, yet it still feels cold and unfinished. Watch three layers transform it.")).strip(),
         "steps": normalized_steps,
-        "outro": str(parsed.get("outro", "Three intentional pieces completely changed the room. Subscribe for more makeovers.")).strip(),
+        "outro": str(parsed.get("outro", "Three thoughtful additions completely transformed this room. Subscribe for daily makeovers.")).strip(),
     }
 
 
-def crop_transparent_edges(rgba_img: Image.Image) -> Image.Image:
-    arr = np.array(rgba_img)
-    alpha = arr[:, :, 3]
-    # Suppress faint background noise halos before computing bounding box
-    cleaned_alpha = np.where(alpha > 18, alpha, 0).astype(np.uint8)
-    arr[:, :, 3] = cleaned_alpha
-    cleaned = Image.fromarray(arr, mode="RGBA")
-    bbox = cleaned.getbbox()
-    if not bbox:
-        raise ValueError("Cutout image is fully transparent.")
-    return cleaned.crop(bbox)
-
-
-def fetch_clean_item_cutout(
-    search_query: str,
-    fallback_query: str,
-    unsplash_access_key: str,
-    rembg_session: Any,
+def generate_item_preview(
+    preview_prompt: str,
+    account_id: str,
+    api_token: str,
+    seed: int,
 ) -> Image.Image:
-    candidate_queries = [search_query, f"{fallback_query} isolated", fallback_query]
-    seen_urls: set[str] = set()
-    last_err: Exception | None = None
+    raw = cloudflare_generate_or_edit_image(
+        prompt=preview_prompt,
+        account_id=account_id,
+        api_token=api_token,
+        width=512,
+        height=512,
+        seed=seed,
+    )
+    return ImageOps.fit(raw, (512, 512), method=Image.Resampling.LANCZOS)
 
-    for query in candidate_queries:
-        photos = fetch_unsplash_photos(
-            query=query,
-            access_key=unsplash_access_key,
-            per_page=10,
-        )
-        for photo in photos:
-            urls = photo.get("urls", {})
-            img_url = urls.get("regular") or urls.get("small") or urls.get("full")
-            if not img_url or img_url in seen_urls:
-                continue
-            seen_urls.add(img_url)
-            try:
-                raw_bytes = download_bytes(img_url)
-                # Normalize image size before rembg for fast CPU execution
-                src_img = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
-                src_img.thumbnail((960, 960), Image.Resampling.LANCZOS)
-                buf = io.BytesIO()
-                src_img.save(buf, format="PNG")
 
-                cutout_bytes = remove(buf.getvalue(), session=rembg_session)
-                cutout_rgba = Image.open(io.BytesIO(cutout_bytes)).convert("RGBA")
-                cropped = crop_transparent_edges(cutout_rgba)
+def regenerate_room_with_item(
+    current_room: Image.Image,
+    regenerate_prompt: str,
+    account_id: str,
+    api_token: str,
+    seed: int,
+) -> Image.Image:
+    raw = cloudflare_generate_or_edit_image(
+        prompt=regenerate_prompt,
+        account_id=account_id,
+        api_token=api_token,
+        width=GEN_WIDTH,
+        height=GEN_HEIGHT,
+        reference_image=current_room,
+        seed=seed,
+    )
+    return ImageOps.fit(
+        raw,
+        (FRAME_WIDTH, FRAME_HEIGHT),
+        method=Image.Resampling.LANCZOS,
+        centering=(0.5, 0.5),
+    )
 
-                w, h = cropped.size
-                if w < 60 or h < 60:
-                    continue
-                alpha_np = np.array(cropped.getchannel("A"))
-                opaque_ratio = float(np.mean(alpha_np > 30))
-                if opaque_ratio < 0.08:
-                    continue
 
-                track_unsplash_download(photo, unsplash_access_key)
-                return cropped
-            except Exception as exc:
-                last_err = exc
-                continue
-
-    raise RuntimeError(f"Could not produce a clean transparent cutout for '{search_query}': {last_err}")
+def _rounded_image(img: Image.Image, size: tuple[int, int], radius: int) -> Image.Image:
+    fitted = ImageOps.fit(img.convert("RGBA"), size, method=Image.Resampling.LANCZOS)
+    mask = Image.new("L", size, 0)
+    mask_draw = ImageDraw.Draw(mask)
+    mask_draw.rounded_rectangle([0, 0, size[0], size[1]], radius=radius, fill=255)
+    fitted.putalpha(mask)
+    return fitted
 
 
 def draw_pointer_and_preview(
     base_room: Image.Image,
-    item_cutout: Image.Image,
+    item_preview: Image.Image,
     item_name: str,
     center_x_pct: float,
     center_y_pct: float,
@@ -351,34 +371,32 @@ def draw_pointer_and_preview(
 
     gold = (224, 174, 62, 255)
     gold_soft = (224, 174, 62, 95)
-    dark_outline = (16, 16, 20, 220)
+    dark_outline = (16, 16, 20, 225)
 
-    # Top-left floating preview card displaying the real transparent PNG item first
-    card_x, card_y = 28, 54
-    card_w, card_h = 264, 304
+    # Top-left floating preview card displaying the AI-generated item FIRST on screen
+    card_x, card_y = 28, 52
+    card_w, card_h = 268, 336
     draw.rounded_rectangle(
         [card_x, card_y, card_x + card_w, card_y + card_h],
         radius=18,
-        fill=(14, 14, 18, 222),
+        fill=(14, 14, 18, 232),
         outline=gold,
         width=3,
     )
 
-    kicker_font = load_font(18)
-    title_font = load_font(22)
-    draw.text((card_x + 18, card_y + 16), f"STEP {step_number}  ·  ADDING", fill=gold, font=kicker_font)
+    kicker_font = load_font(17)
+    title_font = load_font(21)
+    draw.text((card_x + 18, card_y + 15), f"STEP {step_number}  ·  ADDING", fill=gold, font=kicker_font)
 
-    preview_item = item_cutout.copy()
-    preview_item.thumbnail((card_w - 40, card_h - 102), Image.Resampling.LANCZOS)
-    px = card_x + (card_w - preview_item.width) // 2
-    py = card_y + 46 + ((card_h - 100) - preview_item.height) // 2
-    canvas.alpha_composite(preview_item, (px, py))
+    thumb_size = (card_w - 32, card_w - 32)
+    thumb = _rounded_image(item_preview, thumb_size, radius=12)
+    canvas.alpha_composite(thumb, (card_x + 16, card_y + 44))
 
     short_label = item_name if len(item_name) <= 22 else f"{item_name[:20].rstrip()}…"
     bbox = draw.textbbox((0, 0), short_label, font=title_font)
     text_w = bbox[2] - bbox[0]
     draw.text(
-        (card_x + (card_w - text_w) // 2, card_y + card_h - 42),
+        (card_x + (card_w - text_w) // 2, card_y + card_h - 38),
         short_label,
         fill=(245, 245, 242, 255),
         font=title_font,
@@ -392,7 +410,7 @@ def draw_pointer_and_preview(
     draw.ellipse([cx - outer_r, cy - outer_r, cx + outer_r, cy + outer_r], outline=gold, width=5)
     draw.ellipse([cx - inner_r, cy - inner_r, cx + inner_r, cy + inner_r], fill=gold, outline=dark_outline, width=2)
 
-    # Pointer arrow from bottom-right edge of the preview card to the target circle
+    # Pointer arrow from bottom-right of preview card to target circle
     start_x = card_x + card_w - 22
     start_y = card_y + card_h - 14
     dx = cx - start_x
@@ -419,68 +437,6 @@ def draw_pointer_and_preview(
         draw.polygon([p1, p2, p3], fill=gold, outline=dark_outline)
 
     return canvas.convert("RGB")
-
-
-def composite_item_with_shadow(
-    base_room: Image.Image,
-    item_cutout: Image.Image,
-    center_x_pct: float,
-    center_y_pct: float,
-    item_width_pct: float,
-    has_floor_shadow: bool,
-) -> Image.Image:
-    # Work on a copy so every untouched background pixel stays 100% identical
-    room_rgba = base_room.convert("RGBA").copy()
-
-    target_w = max(80, min(int(FRAME_WIDTH * (item_width_pct / 100.0)), int(FRAME_WIDTH * 0.72)))
-    aspect = item_cutout.height / max(1, item_cutout.width)
-    target_h = int(target_w * aspect)
-
-    max_h = int(FRAME_HEIGHT * 0.56)
-    if target_h > max_h:
-        scale = max_h / target_h
-        target_h = max_h
-        target_w = max(60, int(target_w * scale))
-
-    resized = item_cutout.resize((target_w, target_h), Image.Resampling.LANCZOS)
-
-    cx = int(FRAME_WIDTH * (center_x_pct / 100.0))
-    cy = int(FRAME_HEIGHT * (center_y_pct / 100.0))
-    paste_x = max(12, min(FRAME_WIDTH - target_w - 12, cx - target_w // 2))
-    paste_y = max(12, min(FRAME_HEIGHT - target_h - 12, cy - target_h // 2))
-
-    shadow_layer = Image.new("RGBA", room_rgba.size, (0, 0, 0, 0))
-
-    if has_floor_shadow:
-        # Soft elliptical contact shadow beneath floor-standing items
-        s_draw = ImageDraw.Draw(shadow_layer, "RGBA")
-        foot_cx = paste_x + target_w // 2
-        foot_cy = min(FRAME_HEIGHT - 8, paste_y + target_h - int(target_h * 0.03))
-        rx = max(24, int(target_w * 0.44))
-        ry = max(10, int(target_w * 0.11))
-        s_draw.ellipse(
-            [foot_cx - rx, foot_cy - ry, foot_cx + rx, foot_cy + ry],
-            fill=(0, 0, 0, 125),
-        )
-        rx_inner = int(rx * 0.62)
-        ry_inner = max(6, int(ry * 0.58))
-        s_draw.ellipse(
-            [foot_cx - rx_inner, foot_cy - ry_inner, foot_cx + rx_inner, foot_cy + ry_inner],
-            fill=(0, 0, 0, 145),
-        )
-        shadow_layer = shadow_layer.filter(ImageFilter.GaussianBlur(radius=16))
-    else:
-        # Subtle directional wall drop shadow for framed art, mirrors, and wall decor
-        alpha_mask = resized.getchannel("A")
-        solid_dark = Image.new("RGBA", resized.size, (0, 0, 0, 115))
-        shadow_x = min(FRAME_WIDTH - target_w, paste_x + 9)
-        shadow_y = min(FRAME_HEIGHT - target_h, paste_y + 13)
-        shadow_layer.paste(solid_dark, (shadow_x, shadow_y), mask=alpha_mask)
-        shadow_layer = shadow_layer.filter(ImageFilter.GaussianBlur(radius=13))
-
-    room_rgba = Image.alpha_composite(room_rgba, shadow_layer)
-    room_rgba.alpha_composite(resized, (paste_x, paste_y))
-    return room_rgba.convert("RGB")
 
 
 async def _synthesize_edge_tts(text: str, output_path: str) -> None:
@@ -511,20 +467,20 @@ def pil_to_clip(img: Image.Image, duration: float) -> ImageClip:
 
 
 def build_video(
-    unsplash_access_key: str,
+    cloudflare_account_id: str,
+    cloudflare_api_token: str,
     gemini_api_key: str,
     output_path: str,
 ) -> None:
-    print("1/6 Fetching vertical minimalist room photo from Unsplash...")
-    base_room = fetch_vertical_room_image(unsplash_access_key)
+    base_seed = random.randint(1000, 999999)
 
-    print(f"2/6 Analyzing room with {GEMINI_MODEL}...")
+    print(f"1/6 Generating vertical base room via Cloudflare ({CLOUDFLARE_IMAGE_MODEL})...")
+    base_room = generate_base_room(cloudflare_account_id, cloudflare_api_token, seed=base_seed)
+
+    print(f"2/6 Analyzing room and planning 3 makeover layers with {GEMINI_MODEL}...")
     plan = analyze_room_with_gemini(base_room, gemini_api_key)
     print(f"    Intro: {plan['intro']}")
-    print(f"    Planned items: {[s['item_name'] for s in plan['steps']]}")
-
-    print("3/6 Initializing rembg background-removal session (u2net CPU)...")
-    rembg_session = new_session("u2net")
+    print(f"    Planned steps: {[s['item_name'] for s in plan['steps']]}")
 
     opened_audio: list[AudioFileClip] = []
     clips: list[Any] = []
@@ -534,7 +490,7 @@ def build_video(
         tmp = Path(tmp_dir)
         try:
             # Intro clip
-            print("4/6 Generating intro voiceover...")
+            print("3/6 Generating intro voiceover...")
             intro_audio_path = str(tmp / "intro.mp3")
             generate_voiceover(plan["intro"], intro_audio_path)
             intro_audio = AudioFileClip(intro_audio_path)
@@ -545,35 +501,32 @@ def build_video(
 
             current_room = base_room.copy()
 
-            # Step clips
+            # Progressive step clips: item preview FIRST + pointer -> full regenerated room
             for idx, step in enumerate(plan["steps"], start=1):
-                print(
-                    f"5/6 Processing step {idx}/3: {step['item_name']} "
-                    f"({step['unsplash_search']})..."
-                )
-                item_cutout = fetch_clean_item_cutout(
-                    search_query=step["unsplash_search"],
-                    fallback_query=step["item_name"],
-                    unsplash_access_key=unsplash_access_key,
-                    rembg_session=rembg_session,
+                print(f"4/6 Step {idx}/3 — generating item preview: {step['item_name']}...")
+                item_preview = generate_item_preview(
+                    preview_prompt=step["item_preview_prompt"],
+                    account_id=cloudflare_account_id,
+                    api_token=cloudflare_api_token,
+                    seed=base_seed + idx * 17,
                 )
 
                 pointer_frame = draw_pointer_and_preview(
                     base_room=current_room,
-                    item_cutout=item_cutout,
+                    item_preview=item_preview,
                     item_name=step["item_name"],
                     center_x_pct=step["center_x_percent"],
                     center_y_pct=step["center_y_percent"],
                     step_number=idx,
                 )
 
-                updated_room = composite_item_with_shadow(
-                    base_room=current_room,
-                    item_cutout=item_cutout,
-                    center_x_pct=step["center_x_percent"],
-                    center_y_pct=step["center_y_percent"],
-                    item_width_pct=step["item_width_percent"],
-                    has_floor_shadow=step["has_floor_shadow"],
+                print(f"5/6 Step {idx}/3 — regenerating whole room via Cloudflare...")
+                updated_room = regenerate_room_with_item(
+                    current_room=current_room,
+                    regenerate_prompt=step["regenerate_prompt"],
+                    account_id=cloudflare_account_id,
+                    api_token=cloudflare_api_token,
+                    seed=base_seed + idx,
                 )
 
                 step_audio_path = str(tmp / f"step_{idx}.mp3")
@@ -581,10 +534,10 @@ def build_video(
                 step_audio = AudioFileClip(step_audio_path)
                 opened_audio.append(step_audio)
 
-                step_total_dur = max(2.6, step_audio.duration + 0.25)
+                step_total_dur = max(2.8, step_audio.duration + 0.25)
                 part1_dur = step_total_dur * 0.65
                 part2_dur = step_total_dur - part1_dur
-                fade_dur = min(0.45, part2_dur * 0.55)
+                fade_dur = min(0.5, part2_dur * 0.55)
 
                 part1_clip = pil_to_clip(pointer_frame, step_total_dur)
                 part2_clip = (
@@ -600,7 +553,6 @@ def build_video(
                 )
                 clips.append(step_clip)
 
-                # Carry forward the updated room with the real PNG placed inside
                 current_room = updated_room
 
             # Outro clip
@@ -645,10 +597,12 @@ def build_video(
 
 
 def main() -> int:
-    unsplash_access_key = require_env("UNSPLASH_ACCESS_KEY")
+    cloudflare_account_id = require_env("CLOUDFLARE_ACCOUNT_ID")
+    cloudflare_api_token = require_env("CLOUDFLARE_API_TOKEN")
     gemini_api_key = require_env("GEMINI_API_KEY")
     build_video(
-        unsplash_access_key=unsplash_access_key,
+        cloudflare_account_id=cloudflare_account_id,
+        cloudflare_api_token=cloudflare_api_token,
         gemini_api_key=gemini_api_key,
         output_path=OUTPUT_VIDEO,
     )
