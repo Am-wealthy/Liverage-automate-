@@ -176,6 +176,128 @@ def _parse_gradio_output_path(result: Any) -> str:
     raise RuntimeError(f"Gradio returned missing path: {ref}")
 
 
+def _is_non_retryable_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return (
+        ("missing " in msg and "environment variable" in msg)
+        or "invalid username or password" in msg
+        or "401 client error" in msg
+        or "unauthorized" in msg
+        or "no route for that uri" in msg
+    )
+
+
+def _horde_safe_dims(width: int, height: int) -> tuple[int, int]:
+    """Clamp dimensions to multiples of 64 within AI Horde's free anonymous pixel cap."""
+    if height > width:
+        return (384, 640)  # 9:16-friendly portrait (245,760 px)
+    if width > height:
+        return (640, 384)  # 16:9-friendly landscape (245,760 px)
+    return (512, 512)      # square (262,144 px)
+
+
+def _run_ai_horde_job(payload: dict[str, Any], output_path: str, timeout_sec: int = 180) -> str:
+    api_key = os.environ.get("AI_HORDE_API_KEY", "").strip() or "0000000000"
+    headers = {
+        "Content-Type": "application/json",
+        "apikey": api_key,
+        "Client-Agent": "RoomMakeoverPipeline:1.0:anonymous",
+    }
+    submit = requests.post(
+        "https://aihorde.net/api/v2/generate/async",
+        headers=headers,
+        json=payload,
+        timeout=60,
+    )
+    _check_http_error(submit, "ai_horde")
+    job_id = submit.json().get("id")
+    if not job_id:
+        raise RuntimeError(f"AI Horde did not return a job id: {submit.text[:300]}")
+
+    status_url = f"https://aihorde.net/api/v2/generate/status/{job_id}"
+    deadline = time.time() + timeout_sec
+    while time.time() < deadline:
+        time.sleep(5)
+        poll = requests.get(status_url, headers={"Client-Agent": headers["Client-Agent"]}, timeout=30)
+        if not poll.ok:
+            continue
+        data = poll.json()
+        if data.get("faulted"):
+            raise RuntimeError(f"AI Horde job faulted: {str(data)[:300]}")
+        if data.get("done") or data.get("finished"):
+            generations = data.get("generations") or []
+            if not generations:
+                raise RuntimeError("AI Horde finished without returning any image.")
+            img_ref = str(generations[0].get("img", "")).strip()
+            if not img_ref:
+                raise RuntimeError("AI Horde generation missing image data.")
+            if img_ref.startswith("http://") or img_ref.startswith("https://"):
+                img_resp = requests.get(img_ref, timeout=60)
+                img_resp.raise_for_status()
+                return _save_image_bytes(img_resp.content, output_path)
+            if img_ref.startswith("data:") and "," in img_ref:
+                img_ref = img_ref.split(",", 1)[1]
+            return _save_image_bytes(base64.b64decode(img_ref), output_path)
+
+    raise RuntimeError(f"AI Horde job {job_id} timed out after {timeout_sec}s.")
+
+
+def call_ai_horde_img2img(
+    input_img_path: str,
+    prompt: str,
+    output_path: str,
+    config: dict[str, Any],
+) -> str:
+    width, height = _horde_safe_dims(int(config.get("width", 576)), int(config.get("height", 1024)))
+    strength = float(config.get("denoising_strength", DEFAULT_DENOISING_STRENGTH))
+    seed = str(int(config.get("seed", DEFAULT_SEED)))
+    steps = int(config.get("steps", 20))
+
+    ref_bytes = _encode_reference_jpeg(input_img_path, max_side=max(width, height))
+    b64_img = base64.b64encode(ref_bytes).decode("ascii")
+
+    payload = {
+        "prompt": f"{prompt} ### blurry, distorted, low quality, changed background",
+        "params": {
+            "denoising_strength": strength,
+            "steps": steps,
+            "cfg_scale": 7.5,
+            "width": width,
+            "height": height,
+            "seed": seed,
+        },
+        "source_image": b64_img,
+        "source_processing": "img2img",
+        "nsfw": False,
+        "r2": True,
+    }
+    return _run_ai_horde_job(payload, output_path, timeout_sec=int(config.get("timeout_sec", 180)))
+
+
+def call_ai_horde_txt2img(
+    prompt: str,
+    output_path: str,
+    config: dict[str, Any],
+) -> str:
+    width, height = _horde_safe_dims(int(config.get("width", 576)), int(config.get("height", 1024)))
+    seed = str(int(config.get("seed", DEFAULT_SEED)))
+    steps = int(config.get("steps", 20))
+
+    payload = {
+        "prompt": f"{prompt} ### blurry, distorted, text, watermark, low quality",
+        "params": {
+            "steps": steps,
+            "cfg_scale": 7.5,
+            "width": width,
+            "height": height,
+            "seed": seed,
+        },
+        "nsfw": False,
+        "r2": True,
+    }
+    return _run_ai_horde_job(payload, output_path, timeout_sec=int(config.get("timeout_sec", 180)))
+
+
 # ---------------------------------------------------------------------------
 # Route 1: Hugging Face Space via gradio_client (free, no API key required)
 # ---------------------------------------------------------------------------
@@ -185,20 +307,13 @@ def call_gradio_hf(
     output_path: str,
     config: dict[str, Any],
 ) -> str:
-    from gradio_client import Client, handle_file
+    from gradio_client import handle_file
 
     space_id = config.get("space_id", "multimodalart/stable-diffusion-xl")
     strength = float(config.get("denoising_strength", DEFAULT_DENOISING_STRENGTH))
     seed = int(config.get("seed", DEFAULT_SEED))
-    hf_token = os.environ.get("HF_TOKEN", "").strip() or None
 
-    if hf_token:
-        try:
-            client = Client(space_id, token=hf_token)
-        except TypeError:
-            client = Client(space_id, hf_token=hf_token)
-    else:
-        client = Client(space_id)
+    client = _make_gradio_client(space_id)
     img_handle = handle_file(input_img_path)
 
     # Try common SDXL Img2Img endpoint signatures cleanly
@@ -403,7 +518,7 @@ DEFAULT_ROUTES: list[ImageRoute] = [
     ImageRoute(
         name="gradio_hf",
         handler=call_gradio_hf,
-        max_retries=2,
+        max_retries=1,
         config={
             "space_id": "multimodalart/stable-diffusion-xl",
             "denoising_strength": DEFAULT_DENOISING_STRENGTH,
@@ -411,9 +526,21 @@ DEFAULT_ROUTES: list[ImageRoute] = [
         },
     ),
     ImageRoute(
+        name="ai_horde",
+        handler=call_ai_horde_img2img,
+        max_retries=1,
+        config={
+            "denoising_strength": DEFAULT_DENOISING_STRENGTH,
+            "seed": DEFAULT_SEED,
+            "width": 576,
+            "height": 1024,
+            "steps": 20,
+        },
+    ),
+    ImageRoute(
         name="cloudflare",
         handler=call_cloudflare,
-        max_retries=2,
+        max_retries=1,
         config={
             "models": [
                 "@cf/stabilityai/stable-diffusion-xl-base-1.0",
@@ -428,7 +555,7 @@ DEFAULT_ROUTES: list[ImageRoute] = [
     ImageRoute(
         name="stability_ai",
         handler=call_stability_ai,
-        max_retries=2,
+        max_retries=1,
         config={
             "endpoint": "https://api.stability.ai/v2beta/stable-image/generate/sd3",
             "model": "sd3",
@@ -501,8 +628,8 @@ def generate_image(
                 err_msg = f"{route.name} (attempt {attempt}): {exc}"
                 errors.append(err_msg)
                 print(f"[pipeline] Failed: {err_msg}")
-                # Skip futile retries when a required secret is missing
-                if "Missing " in str(exc) and "environment variable" in str(exc):
+                # Skip futile retries when credentials/secrets are missing or rejected
+                if _is_non_retryable_error(exc):
                     break
                 if attempt < total_attempts:
                     backoff = float(2 ** attempt)
@@ -535,7 +662,18 @@ def _make_gradio_client(space_id: str) -> Any:
         try:
             return Client(space_id, token=hf_token)
         except TypeError:
-            return Client(space_id, hf_token=hf_token)
+            try:
+                return Client(space_id, hf_token=hf_token)
+            except Exception as exc:
+                if _is_non_retryable_error(exc):
+                    print(f"[gradio] HF_TOKEN rejected on '{space_id}', retrying anonymously...")
+                    return Client(space_id)
+                raise
+        except Exception as exc:
+            if _is_non_retryable_error(exc):
+                print(f"[gradio] HF_TOKEN rejected on '{space_id}', retrying anonymously...")
+                return Client(space_id)
+            raise
     return Client(space_id)
 
 
@@ -596,25 +734,46 @@ def call_pollinations_txt2img(
     width = int(config.get("width", 576))
     height = int(config.get("height", 1024))
     seed = int(config.get("seed", DEFAULT_SEED))
-    model = str(config.get("model", "flux"))
+    preferred = str(config.get("model", "flux")).strip()
+
+    models_to_try: list[str | None] = []
+    for candidate in (preferred, "sana", None):
+        if candidate not in models_to_try:
+            models_to_try.append(candidate)
 
     encoded_prompt = quote(prompt[:1000], safe="")
     url = f"https://image.pollinations.ai/prompt/{encoded_prompt}"
-    response = requests.get(
-        url,
-        params={
+    headers = {"User-Agent": "Mozilla/5.0 (compatible; RoomMakeoverPipeline/1.0)"}
+
+    last_err: Exception | None = None
+    for model in models_to_try:
+        params: dict[str, Any] = {
             "width": width,
             "height": height,
             "seed": seed,
-            "model": model,
             "nologo": "true",
-        },
-        timeout=DEFAULT_TIMEOUT_SEC,
-    )
-    _check_http_error(response, "pollinations")
-    if not response.content:
-        raise RuntimeError("Pollinations returned an empty image body.")
-    return _save_image_bytes(response.content, output_path)
+        }
+        if model:
+            params["model"] = model
+        try:
+            response = requests.get(
+                url,
+                params=params,
+                headers=headers,
+                timeout=DEFAULT_TIMEOUT_SEC,
+            )
+            _check_http_error(response, f"pollinations:{model or 'default'}")
+            content_type = response.headers.get("Content-Type", "").lower()
+            if not response.content or ("image/" not in content_type and len(response.content) < 2048):
+                raise RuntimeError(
+                    f"Pollinations did not return an image (Content-Type={content_type or 'unknown'})."
+                )
+            return _save_image_bytes(response.content, output_path)
+        except Exception as exc:
+            last_err = exc
+            continue
+
+    raise RuntimeError(f"Pollinations failed across models: {last_err}")
 
 
 def call_cloudflare_txt2img(
@@ -704,16 +863,22 @@ class TextToImageRoute:
 
 DEFAULT_TXT2IMG_ROUTES: list[TextToImageRoute] = [
     TextToImageRoute(
+        name="pollinations",
+        handler=call_pollinations_txt2img,
+        max_retries=1,
+        config={"model": "flux"},
+    ),
+    TextToImageRoute(
         name="gradio_flux_schnell",
         handler=call_gradio_flux_schnell_txt2img,
         max_retries=1,
         config={"space_id": "black-forest-labs/FLUX.1-schnell", "num_inference_steps": 4},
     ),
     TextToImageRoute(
-        name="pollinations",
-        handler=call_pollinations_txt2img,
-        max_retries=2,
-        config={"model": "flux"},
+        name="ai_horde",
+        handler=call_ai_horde_txt2img,
+        max_retries=1,
+        config={"steps": 20},
     ),
     TextToImageRoute(
         name="cloudflare",
@@ -781,7 +946,7 @@ def generate_text_to_image(
                 err_msg = f"{route.name} (attempt {attempt}): {exc}"
                 errors.append(err_msg)
                 print(f"[txt2img] Failed: {err_msg}")
-                if "Missing " in str(exc) and "environment variable" in str(exc):
+                if _is_non_retryable_error(exc):
                     break
                 if attempt < total_attempts:
                     backoff = float(2 ** attempt)
