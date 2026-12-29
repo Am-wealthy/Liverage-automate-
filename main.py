@@ -39,7 +39,7 @@ FPS = 24
 OUTPUT_VIDEO = "final_video.mp4"
 TTS_VOICE = "en-US-AndrewNeural"
 GEMINI_MODEL = "gemini-3.5-flash-lite"
-CLOUDFLARE_IMAGE_MODEL = "meta/muse-image-2.0"
+CLOUDFLARE_IMAGE_MODEL = "@cf/black-forest-labs/flux-2-klein-9b"
 LOCK_COMMAND = (
     "Keep the subject's face, pose, clothing, lighting, and background "
     "completely identical to the reference image."
@@ -192,43 +192,49 @@ def cloudflare_generate_or_edit_image(
             "CLOUDFLARE_ACCOUNT_ID must be only your raw Account ID string (no URL or slashes)."
         )
 
-    # meta/muse-image-2.0 is routed via POST /accounts/{ACCOUNT_ID}/ai/run with model in JSON body
-    url = f"https://api.cloudflare.com/client/v4/accounts/{clean_account}/ai/run"
-    headers = {
-        "Authorization": f"Bearer {api_token}",
-        "Content-Type": "application/json",
-    }
+    # Native Workers AI route using the free daily Neurons allocation
+    url = (
+        f"https://api.cloudflare.com/client/v4/accounts/{clean_account}"
+        f"/ai/run/{CLOUDFLARE_IMAGE_MODEL}"
+    )
+    headers = {"Authorization": f"Bearer {api_token}"}
 
     final_prompt = (
         ensure_lock_command(prompt) if reference_image is not None else prompt[:2000]
     )
-    size_str = "1024x1024" if width == height else "1024x1536"
 
-    ref_sizes = [1024, 768] if reference_image is not None else [0]
+    # flux-2-klein-9b recommends <= 512px reference images; retry smaller if needed
+    ref_sizes = [512, 384] if reference_image is not None else [0]
     last_err: Exception | None = None
 
     for ref_max in ref_sizes:
-        input_payload: dict[str, Any] = {
+        data: dict[str, str] = {
             "prompt": final_prompt,
-            "size": size_str,
+            "width": str(width),
+            "height": str(height),
         }
-        if reference_image is not None:
-            ref_bytes = _encode_reference_jpeg(reference_image, ref_max)
-            b64_ref = base64.b64encode(ref_bytes).decode("ascii")
-            input_payload["images"] = [f"data:image/jpeg;base64,{b64_ref}"]
-
-        body = {
-            "model": CLOUDFLARE_IMAGE_MODEL,
-            "input": input_payload,
-        }
+        if seed is not None:
+            data["seed"] = str(seed)
 
         try:
-            response = requests.post(
-                url,
-                headers=headers,
-                json=body,
-                timeout=120,
-            )
+            # Always send multipart/form-data (do NOT set Content-Type manually so requests sets the boundary)
+            if reference_image is not None:
+                ref_bytes = _encode_reference_jpeg(reference_image, ref_max)
+                response = requests.post(
+                    url,
+                    headers=headers,
+                    data=data,
+                    files={"input_image_0": ("room.jpg", ref_bytes, "image/jpeg")},
+                    timeout=120,
+                )
+            else:
+                multipart_fields = [(k, (None, v)) for k, v in data.items()]
+                response = requests.post(
+                    url,
+                    headers=headers,
+                    files=multipart_fields,
+                    timeout=120,
+                )
             if not response.ok:
                 raise RuntimeError(
                     f"HTTP {response.status_code}: {response.text[:400]}"
