@@ -19,6 +19,12 @@ from google import genai
 from google.genai import types
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
+from image_pipeline import (
+    DEFAULT_SEED,
+    ensure_lock_command,
+    generate_image as run_redundant_img2img,
+)
+
 # Compatibility shim: moviepy==1.0.3 references deprecated PIL.Image.ANTIALIAS
 if not hasattr(Image, "ANTIALIAS"):
     Image.ANTIALIAS = Image.Resampling.LANCZOS
@@ -40,10 +46,6 @@ OUTPUT_VIDEO = "final_video.mp4"
 TTS_VOICE = "en-US-AndrewNeural"
 GEMINI_MODEL = "gemini-3.5-flash-lite"
 CLOUDFLARE_IMAGE_MODEL = "@cf/black-forest-labs/flux-2-klein-9b"
-LOCK_COMMAND = (
-    "Keep the subject's face, pose, clothing, lighting, and background "
-    "completely identical to the reference image."
-)
 
 BASE_ROOM_PROMPTS = [
     (
@@ -161,20 +163,6 @@ def _encode_reference_jpeg(img: Image.Image, max_side: int) -> bytes:
     buf = io.BytesIO()
     ref.save(buf, format="JPEG", quality=90)
     return buf.getvalue()
-
-
-def ensure_lock_command(delta_prompt: str) -> str:
-    cleaned = delta_prompt.strip()
-    if LOCK_COMMAND.lower() in cleaned.lower():
-        if len(cleaned) <= 2000:
-            return cleaned
-        cleaned = cleaned[: 2000 - len(LOCK_COMMAND) - 2].rstrip(" .")
-    else:
-        cleaned = cleaned.rstrip(".")
-        max_delta = 2000 - len(LOCK_COMMAND) - 2
-        if len(cleaned) > max_delta:
-            cleaned = cleaned[:max_delta].rstrip(" .")
-    return f"{cleaned}. {LOCK_COMMAND}"
 
 
 def cloudflare_generate_or_edit_image(
@@ -386,15 +374,27 @@ def regenerate_room_with_item(
     api_token: str,
     seed: int,
 ) -> Image.Image:
-    raw = cloudflare_generate_or_edit_image(
-        prompt=regenerate_prompt,
-        account_id=account_id,
-        api_token=api_token,
-        width=GEN_WIDTH,
-        height=GEN_HEIGHT,
-        reference_image=current_room,
-        seed=seed,
-    )
+    # Delegate sequential img2img edits to the redundant pipeline:
+    # gradio_hf (free) -> cloudflare (free-tier) -> stability_ai (paid fallback)
+    with tempfile.TemporaryDirectory() as edit_tmp:
+        in_path = str(Path(edit_tmp) / "reference.png")
+        out_path = str(Path(edit_tmp) / "edited.png")
+        current_room.convert("RGB").save(in_path, format="PNG")
+
+        report = run_redundant_img2img(
+            input_img_path=in_path,
+            prompt=regenerate_prompt,
+            output_path=out_path,
+            enforce_lock_phrase=True,
+        )
+        if report["status"] != "success":
+            raise RuntimeError(
+                f"All image-to-image routes failed: {'; '.join(report['errors'])}"
+            )
+        print(f"    Edited room generated via route: {report['route_used']}")
+        with Image.open(report["image_saved_to"]) as edited:
+            raw = edited.convert("RGB").copy()
+
     return ImageOps.fit(
         raw,
         (FRAME_WIDTH, FRAME_HEIGHT),
@@ -529,7 +529,7 @@ def build_video(
     gemini_api_key: str,
     output_path: str,
 ) -> None:
-    base_seed = random.randint(1000, 999999)
+    base_seed = DEFAULT_SEED
 
     print(f"1/6 Generating vertical base room via Cloudflare ({CLOUDFLARE_IMAGE_MODEL})...")
     base_room = generate_base_room(cloudflare_account_id, cloudflare_api_token, seed=base_seed)
@@ -577,7 +577,7 @@ def build_video(
                     step_number=idx,
                 )
 
-                print(f"5/6 Step {idx}/3 — regenerating whole room via Cloudflare...")
+                print(f"5/6 Step {idx}/3 — regenerating whole room via redundant img2img pipeline...")
                 updated_room = regenerate_room_with_item(
                     current_room=current_room,
                     regenerate_prompt=step["regenerate_prompt"],
