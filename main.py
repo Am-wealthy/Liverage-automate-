@@ -39,7 +39,11 @@ FPS = 24
 OUTPUT_VIDEO = "final_video.mp4"
 TTS_VOICE = "en-US-AndrewNeural"
 GEMINI_MODEL = "gemini-3.5-flash-lite"
-CLOUDFLARE_IMAGE_MODEL = "@cf/black-forest-labs/flux-2-klein-4b"
+CLOUDFLARE_IMAGE_MODEL = "@cf/meta/muse-image-2.0"
+LOCK_COMMAND = (
+    "Keep the subject's face, pose, clothing, lighting, and background "
+    "completely identical to the reference image."
+)
 
 BASE_ROOM_PROMPTS = [
     (
@@ -131,6 +135,20 @@ def _encode_reference_jpeg(img: Image.Image, max_side: int) -> bytes:
     return buf.getvalue()
 
 
+def ensure_lock_command(delta_prompt: str) -> str:
+    cleaned = delta_prompt.strip()
+    if LOCK_COMMAND.lower() in cleaned.lower():
+        if len(cleaned) <= 2000:
+            return cleaned
+        cleaned = cleaned[: 2000 - len(LOCK_COMMAND) - 2].rstrip(" .")
+    else:
+        cleaned = cleaned.rstrip(".")
+        max_delta = 2000 - len(LOCK_COMMAND) - 2
+        if len(cleaned) > max_delta:
+            cleaned = cleaned[:max_delta].rstrip(" .")
+    return f"{cleaned}. {LOCK_COMMAND}"
+
+
 def cloudflare_generate_or_edit_image(
     prompt: str,
     account_id: str,
@@ -146,13 +164,17 @@ def cloudflare_generate_or_edit_image(
     )
     headers = {"Authorization": f"Bearer {api_token}"}
 
+    final_prompt = (
+        ensure_lock_command(prompt) if reference_image is not None else prompt[:2000]
+    )
+
     # For reference edits, try crisp 768px first and fall back to 512px if size-constrained
     ref_sizes = [768, 512] if reference_image is not None else [0]
     last_err: Exception | None = None
 
     for ref_max in ref_sizes:
         data: dict[str, str] = {
-            "prompt": prompt[:2000],
+            "prompt": final_prompt,
             "width": str(width),
             "height": str(height),
         }
@@ -160,14 +182,14 @@ def cloudflare_generate_or_edit_image(
             data["seed"] = str(seed)
 
         try:
-            # Do NOT set Content-Type manually so requests adds the multipart boundary
+            # Always send multipart/form-data (let requests set the boundary header automatically)
             if reference_image is not None:
                 ref_bytes = _encode_reference_jpeg(reference_image, ref_max)
                 response = requests.post(
                     url,
                     headers=headers,
                     data=data,
-                    files={"input_image_0": ("room.jpg", ref_bytes, "image/jpeg")},
+                    files={"image": ("reference.jpg", ref_bytes, "image/jpeg")},
                     timeout=120,
                 )
             else:
@@ -239,7 +261,7 @@ def analyze_room_with_gemini(room_img: Image.Image, gemini_api_key: str) -> dict
         "    {\n"
         '      "item_name": "Short human-friendly name (2-4 words)",\n'
         '      "item_preview_prompt": "Clean studio product photo of [exact item description] centered on a plain dark charcoal studio surface, soft diffused lighting, minimalist luxury interior catalog photography, no text.",\n'
-        '      "regenerate_prompt": "Keep the EXACT same room architecture, camera angle, window, flooring, existing furniture, and previously added items from the reference image unchanged. Naturally ADD [detailed item description with exact placement, color, and material] with realistic shadows and warm lighting so everything blends seamlessly.",\n'
+        '      "regenerate_prompt": "DELTA-ONLY edit instruction describing ONLY the single new item, material, color, and exact placement to add (do NOT re-describe the existing room, walls, window, furniture, or lighting). End with: Keep the subject\'s face, pose, clothing, lighting, and background completely identical to the reference image.",\n'
         '      "voiceover": "Natural 1-2 sentence narration (max 24 words) pointing at this spot, naming the item shown on screen, and explaining why it blends.",\n'
         '      "center_x_percent": 50,\n'
         '      "center_y_percent": 45\n'
@@ -280,9 +302,9 @@ def analyze_room_with_gemini(room_img: Image.Image, gemini_api_key: str) -> dict
             str(raw_step.get("item_preview_prompt", "")).strip()
             or f"Studio product photo of a modern minimalist {item_name} on a plain dark neutral background, soft lighting, no text."
         )
-        regen_prompt = (
+        regen_prompt = ensure_lock_command(
             str(raw_step.get("regenerate_prompt", "")).strip()
-            or f"Keep the exact same room, camera angle, lighting, and existing furniture from the reference image unchanged. Seamlessly add a {item_name} with realistic shadows and natural blending."
+            or f"Add a {item_name} naturally into the open space."
         )
         voiceover = (
             str(raw_step.get("voiceover", f"Adding this {item_name} warms up the space and ties the palette together.")).strip()
