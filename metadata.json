@@ -1,0 +1,6 @@
+{
+  "name": "FrameStage",
+  "description": "YouTube room makeover studio with interactive pointers, on-screen item previews, progressive room transformations, and voiceover scripting.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
